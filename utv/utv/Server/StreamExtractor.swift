@@ -13,22 +13,22 @@ struct StreamFormat: Codable, Sendable {
     let isAudio: Bool           // derived from mimeType
 }
 
-/// Extracts direct stream URLs from YouTube watch pages.
+/// Extracts direct stream URLs from YouTube using the innertube player API.
 ///
-/// Follows the same pattern as `ChannelBrowser.extractYtInitialData()`:
-/// fetch HTML, find embedded JSON via brace-depth matching, parse streaming data.
+/// Uses the ANDROID_VR client identity which returns direct URLs (no signature
+/// cipher) for all qualities up to 2160p.
 struct StreamExtractor {
 
     enum ExtractionError: Error, LocalizedError {
-        case fetchFailed
-        case noPlayerResponse
+        case requestFailed
+        case notPlayable(String)
         case noStreamingData
         case noPlayableStreams
 
         var errorDescription: String? {
             switch self {
-            case .fetchFailed: return "Failed to fetch watch page"
-            case .noPlayerResponse: return "Could not find ytInitialPlayerResponse"
+            case .requestFailed: return "Failed to fetch player response"
+            case .notPlayable(let reason): return "Video not playable: \(reason)"
             case .noStreamingData: return "No streaming data in player response"
             case .noPlayableStreams: return "No playable stream URLs found"
             }
@@ -37,60 +37,43 @@ struct StreamExtractor {
 
     /// Extract all available stream formats for a video.
     static func extract(videoID: String) async throws -> [StreamFormat] {
-        let html = try await fetchWatchPage(videoID: videoID)
-        let playerResponse = try extractPlayerResponse(from: html)
+        let playerResponse = try await fetchPlayerResponse(videoID: videoID)
         return try parseStreamingData(from: playerResponse)
     }
 
     // MARK: - Private
 
-    private static func fetchWatchPage(videoID: String) async throws -> String {
-        let url = URL(string: "https://www.youtube.com/watch?v=\(videoID)")!
+    /// Fetch player response via the innertube player API using the ANDROID_VR client.
+    private static func fetchPlayerResponse(videoID: String) async throws -> [String: Any] {
+        let url = URL(string: "https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8")!
         var request = URLRequest(url: url)
-        request.setValue(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-            forHTTPHeaderField: "User-Agent"
-        )
-        await ConsentManager.shared.applyToRequest(&request)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Mozilla/5.0 (Linux; Android 12)", forHTTPHeaderField: "User-Agent")
+
+        let body: [String: Any] = [
+            "videoId": videoID,
+            "context": [
+                "client": [
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.57.29",
+                ]
+            ]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, _) = try await URLSession.shared.data(for: request)
-        guard let html = String(data: data, encoding: .utf8) else {
-            throw ExtractionError.fetchFailed
-        }
-        return html
-    }
-
-    /// Extract `ytInitialPlayerResponse` JSON from the HTML using brace-depth matching.
-    private static func extractPlayerResponse(from html: String) throws -> [String: Any] {
-        guard let startRange = html.range(of: "var ytInitialPlayerResponse = ") else {
-            throw ExtractionError.noPlayerResponse
-        }
-        let jsonStart = startRange.upperBound
-        let remaining = html[jsonStart...]
-
-        var depth = 0
-        var endIndex = remaining.startIndex
-        for i in remaining.indices {
-            let c = remaining[i]
-            if c == "{" { depth += 1 }
-            else if c == "}" {
-                depth -= 1
-                if depth == 0 {
-                    endIndex = remaining.index(after: i)
-                    break
-                }
-            }
+        guard let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ExtractionError.requestFailed
         }
 
-        guard depth == 0, endIndex > remaining.startIndex else {
-            throw ExtractionError.noPlayerResponse
+        // Check playability
+        if let status = dict["playabilityStatus"] as? [String: Any],
+           let statusStr = status["status"] as? String, statusStr != "OK" {
+            let reason = status["reason"] as? String ?? statusStr
+            throw ExtractionError.notPlayable(reason)
         }
 
-        let jsonString = remaining[remaining.startIndex..<endIndex]
-        guard let data = jsonString.data(using: .utf8),
-              let dict = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ExtractionError.noPlayerResponse
-        }
         return dict
     }
 

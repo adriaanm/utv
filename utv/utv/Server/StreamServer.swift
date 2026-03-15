@@ -24,6 +24,7 @@ final class StreamServer: ObservableObject {
             let params = NWParameters.tcp
             listener = try NWListener(using: params)
             listener?.service = NWListener.Service(name: "utv", type: "_utv._tcp")
+            print("[StreamServer] created listener, setting up handlers...")
 
             listener?.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor [weak self] in
@@ -32,10 +33,14 @@ final class StreamServer: ObservableObject {
                     case .ready:
                         if let port = self.listener?.port?.rawValue {
                             self.port = port
-                            self.logger.info("Stream server listening on port \(port)")
+                            print("[StreamServer] listening on port \(port)")
                         }
+                    case .waiting(let error):
+                        print("[StreamServer] waiting: \(error)")
                     case .failed(let error):
-                        self.logger.error("Server failed: \(error)")
+                        print("[StreamServer] failed: \(error)")
+                    case .cancelled:
+                        print("[StreamServer] cancelled")
                     default:
                         break
                     }
