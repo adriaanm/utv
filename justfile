@@ -79,3 +79,19 @@ adblock-status:
     echo ""
     echo "==> Submodule versions:"
     git submodule status --cached | sed 's/^/  /'
+
+# Test stream extraction: resolve a video ID to a stream URL via the local server
+test-stream videoID:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Try to find the server port from the running app
+    PORT=$(lsof -iTCP -sTCP:LISTEN -n -P 2>/dev/null | grep utv | awk '{print $9}' | cut -d: -f2 | head -1)
+    if [ -z "$PORT" ]; then
+        echo "Error: utv is not running or server not started. Launch the app first."
+        exit 1
+    fi
+    echo "==> Requesting stream for {{videoID}} from localhost:$PORT"
+    curl -s "http://localhost:$PORT/stream/{{videoID}}" | python3 -m json.tool
+    echo ""
+    echo "==> HLS manifest:"
+    curl -s "http://localhost:$PORT/hls/{{videoID}}.m3u8" | head -20
