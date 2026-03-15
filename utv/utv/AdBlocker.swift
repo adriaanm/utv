@@ -2,8 +2,13 @@
 import WebKit
 
 struct AdBlocker {
+    /// Shared process pool so all WKWebViews share JS session state (cookies, localStorage).
+    /// This lets the StreamExtractor benefit from session state built up by the main UI.
+    static let sharedProcessPool = WKProcessPool()
+
     /// Configure a WKWebViewConfiguration with content blocking rules and scriptlet injection.
     static func configure(_ config: WKWebViewConfiguration) {
+        config.processPool = sharedProcessPool
         let userContentController = config.userContentController
 
         // 1. Compile WebKit content blocker rules

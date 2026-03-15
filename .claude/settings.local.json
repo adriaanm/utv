@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(git submodule:*)",
+      "Bash(test:*)",
+      "Bash(git:*)",
+      "Bash(python3:*)",
+      "Bash(ls:*)",
+      "Bash(brew install:*)",
+      "Bash(xcodegen generate:*)",
+      "Bash(xcodebuild:*)",
+      "Bash(pkill:*)",
+      "Bash(log show:*)",
+      "Bash(just generate:*)",
+      "Bash(just build:*)",
+      "Bash(swift:*)",
+      "Bash(sips:*)",
+      "Bash(/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister:*)",
+      "Bash(just run:*)",
+      "Bash(curl:*)",
+      "Bash(just:*)"
+    ]
+  }
+}

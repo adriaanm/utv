@@ -3,14 +3,15 @@ import Foundation
 import Network
 import SwiftData
 import OSLog
+import WebKit
 
-/// Minimal HTTP server that resolves YouTube video IDs to stream URLs and serves HLS manifests.
+/// HTTP server that proxies YouTube video streams for tvOS clients.
 ///
 /// Advertises via Bonjour as `_utv._tcp` so tvOS clients can discover it.
 /// Endpoints:
-/// - `GET /channels` → returns JSON array of channels with their videos
-/// - `GET /stream/<videoID>` → extracts streams, returns JSON with HLS manifest URL
-/// - `GET /hls/<videoID>.m3u8` → serves a generated HLS manifest pointing to YouTube's adaptive streams
+/// - `GET /channels` → JSON array of channels with their videos
+/// - `GET /stream/<videoID>` → extracts stream URL via headless WKWebView, returns proxy URL
+/// - `GET /proxy/<videoID>` → proxies the video bytes from YouTube to the client
 @MainActor
 final class StreamServer: ObservableObject {
     private let logger = Logger(subsystem: "com.utv.app", category: "StreamServer")
@@ -18,8 +19,8 @@ final class StreamServer: ObservableObject {
     @Published private(set) var port: UInt16 = 0
     var modelContainer: ModelContainer?
 
-    /// Cached manifests: videoID → (manifest string, timestamp)
-    private var manifestCache: [String: (manifest: String, created: Date)] = [:]
+    /// Cached stream URLs: videoID → (googlevideo URL, timestamp)
+    private var streamCache: [String: (url: String, created: Date)] = [:]
     private let cacheDuration: TimeInterval = 5 * 3600  // 5 hours
 
     func start() {
@@ -104,9 +105,18 @@ final class StreamServer: ObservableObject {
         } else if path.hasPrefix("/stream/") {
             let videoID = String(path.dropFirst("/stream/".count))
             await handleStreamRequest(videoID: videoID, connection: connection)
-        } else if path.hasPrefix("/hls/") && path.hasSuffix(".m3u8") {
-            let videoID = String(path.dropFirst("/hls/".count).dropLast(".m3u8".count))
-            handleHLSRequest(videoID: videoID, connection: connection)
+        } else if path.hasPrefix("/proxy/") {
+            let videoID = String(path.dropFirst("/proxy/".count))
+            await handleProxyRequest(videoID: videoID, connection: connection)
+        } else if path.hasPrefix("/debug/") {
+            let videoID = String(path.dropFirst("/debug/".count))
+            if let cached = streamCache[videoID] {
+                sendResponse(connection: connection, status: "200 OK",
+                            contentType: "text/plain", body: cached.url)
+            } else {
+                sendResponse(connection: connection, status: "404 Not Found",
+                            contentType: "text/plain", body: "No cached URL for \(videoID)")
+            }
         } else {
             sendResponse(connection: connection, status: "404 Not Found",
                         contentType: "application/json", body: #"{"error":"Not found"}"#)
@@ -164,15 +174,18 @@ final class StreamServer: ObservableObject {
 
     private func handleStreamRequest(videoID: String, connection: NWConnection) async {
         do {
-            // Extract streams and generate manifest if not cached
-            if !hasCachedManifest(videoID: videoID) {
-                let formats = try await StreamExtractor.extract(videoID: videoID)
-                let manifest = generateHLSManifest(from: formats)
-                manifestCache[videoID] = (manifest, Date())
+            // Extract stream URL if not cached
+            if !hasCachedStream(videoID: videoID) {
+                let extractor = StreamExtractor.acquire()
+                let streamURL = try await extractor.extract(videoID: videoID)
+                StreamExtractor.release(extractor)
+                streamCache[videoID] = (streamURL, Date())
+                logger.info("Extracted stream URL for \(videoID)")
             }
 
-            let hlsURL = "http://localhost:\(port)/hls/\(videoID).m3u8"
-            let json = #"{"url":"\#(hlsURL)","videoID":"\#(videoID)"}"#
+            // Return a proxy URL — the TV will fetch video bytes through us
+            let proxyURL = "http://localhost:\(port)/proxy/\(videoID)"
+            let json = #"{"url":"\#(proxyURL)","videoID":"\#(videoID)"}"#
             sendResponse(connection: connection, status: "200 OK",
                         contentType: "application/json", body: json)
         } catch {
@@ -183,93 +196,97 @@ final class StreamServer: ObservableObject {
         }
     }
 
-    // MARK: - /hls/<videoID>.m3u8
+    // MARK: - /proxy/<videoID>
 
-    private func handleHLSRequest(videoID: String, connection: NWConnection) {
-        guard let cached = manifestCache[videoID] else {
+    /// Proxies video bytes from YouTube to the client.
+    /// The Mac fetches from googlevideo.com and relays to the Apple TV.
+    private func handleProxyRequest(videoID: String, connection: NWConnection) async {
+        guard let cached = streamCache[videoID] else {
             sendResponse(connection: connection, status: "404 Not Found",
                         contentType: "application/json",
-                        body: #"{"error":"No manifest for \#(videoID). Call /stream/\#(videoID) first."}"#)
+                        body: #"{"error":"No stream for \#(videoID). Call /stream/\#(videoID) first."}"#)
             return
         }
 
-        sendResponse(connection: connection, status: "200 OK",
-                    contentType: "application/vnd.apple.mpegurl", body: cached.manifest)
-    }
-
-    // MARK: - HLS manifest generation
-
-    /// Generate a master HLS manifest from YouTube's adaptive formats.
-    ///
-    /// Picks the best video streams (by resolution) and best audio stream,
-    /// creating variant entries that AVPlayer can switch between.
-    private func generateHLSManifest(from formats: [StreamFormat]) -> String {
-        let videoFormats = formats
-            .filter { !$0.isAudio && $0.width != nil && $0.height != nil }
-            .sorted { $0.bitrate > $1.bitrate }
-
-        let audioFormats = formats
-            .filter { $0.isAudio }
-            .sorted { $0.bitrate > $1.bitrate }
-
-        // If we have adaptive formats, build a proper master playlist
-        if !videoFormats.isEmpty, let bestAudio = audioFormats.first {
-            return buildMasterPlaylist(videoFormats: videoFormats, audio: bestAudio)
+        guard let youtubeURL = URL(string: cached.url) else {
+            sendResponse(connection: connection, status: "500 Internal Server Error",
+                        contentType: "application/json", body: #"{"error":"Invalid cached URL"}"#)
+            return
         }
 
-        // Fallback: combined formats (muxed audio+video)
-        let combined = formats.filter { !$0.isAudio && $0.qualityLabel != nil }
-            .sorted { $0.bitrate > $1.bitrate }
-        if let best = combined.first {
-            return buildSimplePlaylist(url: best.url)
+        do {
+            // Get cookies from WKWebView's cookie store to authenticate with YouTube
+            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            let ytCookies = cookies.filter { $0.domain.contains("youtube") || $0.domain.contains("google") }
+            let cookieHeader = ytCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+
+            var request = URLRequest(url: youtubeURL)
+            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                           forHTTPHeaderField: "User-Agent")
+            request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+            request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+            if !cookieHeader.isEmpty {
+                request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+
+            // Stream the response using bytes to avoid loading entire video into memory
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                sendResponse(connection: connection, status: "502 Bad Gateway",
+                            contentType: "application/json", body: #"{"error":"Bad upstream response"}"#)
+                return
+            }
+
+            if httpResponse.statusCode != 200 {
+                sendResponse(connection: connection, status: "\(httpResponse.statusCode) Upstream Error",
+                            contentType: "application/json",
+                            body: #"{"error":"YouTube returned \#(httpResponse.statusCode)"}"#)
+                return
+            }
+
+            let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "video/mp4"
+            let contentLength = httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "0"
+
+            // Send HTTP headers first
+            let header = """
+            HTTP/1.1 200 OK\r
+            Content-Type: \(contentType)\r
+            Content-Length: \(contentLength)\r
+            Access-Control-Allow-Origin: *\r
+            Connection: close\r
+            \r
+
+            """
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in })
+
+            // Stream video data in chunks
+            var buffer = Data()
+            let chunkSize = 64 * 1024  // 64KB chunks
+            for try await byte in bytes {
+                buffer.append(byte)
+                if buffer.count >= chunkSize {
+                    let chunk = buffer
+                    buffer = Data()
+                    connection.send(content: chunk, completion: .contentProcessed { _ in })
+                }
+            }
+            // Send remaining bytes
+            if !buffer.isEmpty {
+                connection.send(content: buffer, completion: .contentProcessed { _ in })
+            }
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                          completion: .contentProcessed { _ in connection.cancel() })
+        } catch {
+            let errorJSON = #"{"error":"Proxy fetch failed: \#(error.localizedDescription)"}"#
+            sendResponse(connection: connection, status: "502 Bad Gateway",
+                        contentType: "application/json", body: errorJSON)
         }
-
-        // Last resort: just use the highest bitrate stream
-        if let any = formats.max(by: { $0.bitrate < $1.bitrate }) {
-            return buildSimplePlaylist(url: any.url)
-        }
-
-        return "#EXTM3U\n#EXT-X-ENDLIST\n"
-    }
-
-    private func buildMasterPlaylist(videoFormats: [StreamFormat], audio: StreamFormat) -> String {
-        var lines = ["#EXTM3U"]
-
-        // Audio group
-        let audioURI = audio.url.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? audio.url
-        lines.append("""
-        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="default",DEFAULT=YES,AUTOSELECT=YES,URI="\(audioURI)"
-        """.trimmingCharacters(in: .whitespaces))
-
-        // Deduplicate by resolution, keeping highest bitrate per resolution
-        var seen = Set<String>()
-        for video in videoFormats {
-            guard let w = video.width, let h = video.height else { continue }
-            let key = "\(w)x\(h)"
-            guard !seen.contains(key) else { continue }
-            seen.insert(key)
-
-            lines.append("#EXT-X-STREAM-INF:BANDWIDTH=\(video.bitrate),RESOLUTION=\(w)x\(h),AUDIO=\"audio\"")
-            lines.append(video.url)
-        }
-
-        return lines.joined(separator: "\n") + "\n"
-    }
-
-    private func buildSimplePlaylist(url: String) -> String {
-        """
-        #EXTM3U
-        #EXT-X-TARGETDURATION:36000
-        #EXTINF:36000,
-        \(url)
-        #EXT-X-ENDLIST
-        """
     }
 
     // MARK: - Helpers
 
-    private func hasCachedManifest(videoID: String) -> Bool {
-        guard let cached = manifestCache[videoID] else { return false }
+    private func hasCachedStream(videoID: String) -> Bool {
+        guard let cached = streamCache[videoID] else { return false }
         return Date().timeIntervalSince(cached.created) < cacheDuration
     }
 
