@@ -3,22 +3,23 @@ import SwiftData
 
 @main
 struct utvApp: App {
+    let container: ModelContainer
+
     #if os(macOS)
     @StateObject private var streamServer = StreamServer()
     #endif
 
+    init() {
+        do {
+            container = try ModelContainer(for: Channel.self, Video.self)
+        } catch {
+            fatalError("Failed to create ModelContainer: \(error)")
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                #if os(macOS)
-                .environmentObject(streamServer)
-                .task {
-                    streamServer.start()
-                }
-                #endif
-                #if os(tvOS)
-                .environmentObject(ServerDiscovery.shared)
-                #endif
+            rootView
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)
@@ -50,6 +51,23 @@ struct utvApp: App {
             }
         }
         #endif
-        .modelContainer(for: [Channel.self, Video.self])
+        .modelContainer(container)
+    }
+
+    @ViewBuilder
+    private var rootView: some View {
+        #if os(tvOS)
+        TVContentView()
+            .environmentObject(ServerDiscovery.shared)
+        #elseif os(macOS)
+        ContentView()
+            .environmentObject(streamServer)
+            .task {
+                streamServer.modelContainer = container
+                streamServer.start()
+            }
+        #else
+        ContentView()
+        #endif
     }
 }

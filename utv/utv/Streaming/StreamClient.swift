@@ -25,6 +25,24 @@ struct StreamClient {
         }
     }
 
+    /// Fetch channels and their videos from the utv server.
+    @MainActor
+    static func fetchChannels(server: ServerDiscovery.Server) async throws -> [RemoteChannel] {
+        let (host, port) = try await resolveEndpoint(server.endpoint)
+        let url = URL(string: "http://\(host):\(port)/channels")!
+
+        logger.info("Fetching channels from \(host):\(port)")
+
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
+            throw ClientError.requestFailed("Failed to fetch channels")
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode([RemoteChannel].self, from: data)
+    }
+
     /// Resolve a video ID to a stream URL via the utv server.
     @MainActor
     static func resolve(videoID: String, server: ServerDiscovery.Server) async throws -> StreamInfo {

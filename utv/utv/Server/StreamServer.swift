@@ -1,12 +1,14 @@
 #if os(macOS)
 import Foundation
 import Network
+import SwiftData
 import OSLog
 
 /// Minimal HTTP server that resolves YouTube video IDs to stream URLs and serves HLS manifests.
 ///
 /// Advertises via Bonjour as `_utv._tcp` so tvOS clients can discover it.
-/// Two endpoints:
+/// Endpoints:
+/// - `GET /channels` → returns JSON array of channels with their videos
 /// - `GET /stream/<videoID>` → extracts streams, returns JSON with HLS manifest URL
 /// - `GET /hls/<videoID>.m3u8` → serves a generated HLS manifest pointing to YouTube's adaptive streams
 @MainActor
@@ -14,6 +16,7 @@ final class StreamServer: ObservableObject {
     private let logger = Logger(subsystem: "com.utv.app", category: "StreamServer")
     private var listener: NWListener?
     @Published private(set) var port: UInt16 = 0
+    var modelContainer: ModelContainer?
 
     /// Cached manifests: videoID → (manifest string, timestamp)
     private var manifestCache: [String: (manifest: String, created: Date)] = [:]
@@ -96,7 +99,9 @@ final class StreamServer: ObservableObject {
 
         let path = String(parts[1])
 
-        if path.hasPrefix("/stream/") {
+        if path == "/channels" {
+            await handleChannelsRequest(connection: connection)
+        } else if path.hasPrefix("/stream/") {
             let videoID = String(path.dropFirst("/stream/".count))
             await handleStreamRequest(videoID: videoID, connection: connection)
         } else if path.hasPrefix("/hls/") && path.hasSuffix(".m3u8") {
@@ -105,6 +110,53 @@ final class StreamServer: ObservableObject {
         } else {
             sendResponse(connection: connection, status: "404 Not Found",
                         contentType: "application/json", body: #"{"error":"Not found"}"#)
+        }
+    }
+
+    // MARK: - /channels
+
+    private func handleChannelsRequest(connection: NWConnection) async {
+        guard let container = modelContainer else {
+            sendResponse(connection: connection, status: "500 Internal Server Error",
+                        contentType: "application/json", body: #"{"error":"No model container"}"#)
+            return
+        }
+
+        do {
+            let context = ModelContext(container)
+            let descriptor = FetchDescriptor<Channel>(sortBy: [SortDescriptor(\.displayName)])
+            let channels = try context.fetch(descriptor)
+
+            let remote = channels.map { channel in
+                RemoteChannel(
+                    channelID: channel.channelID,
+                    handle: channel.handle,
+                    displayName: channel.displayName,
+                    videos: channel.videos.map { video in
+                        RemoteVideo(
+                            videoID: video.videoID,
+                            title: video.title,
+                            publishedAt: video.publishedAt,
+                            thumbnailURL: video.thumbnailURL,
+                            isShort: video.isShort,
+                            watched: video.watched,
+                            lastPosition: video.lastPosition,
+                            duration: video.duration
+                        )
+                    }
+                )
+            }
+
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(remote)
+            let json = String(data: data, encoding: .utf8) ?? "[]"
+            sendResponse(connection: connection, status: "200 OK",
+                        contentType: "application/json", body: json)
+        } catch {
+            let errorJSON = #"{"error":"\#(error.localizedDescription)"}"#
+            sendResponse(connection: connection, status: "500 Internal Server Error",
+                        contentType: "application/json", body: errorJSON)
         }
     }
 
