@@ -70,8 +70,8 @@ struct TVContentView: View {
 
     @ViewBuilder
     private var detail: some View {
-        if let playingVideo {
-            TVRemotePlayerView(video: playingVideo, server: discovery.selectedServer!) {
+        if let playingVideo, let server = discovery.selectedServer {
+            TVRemotePlayerView(video: playingVideo, server: server) {
                 self.playingVideo = nil
             }
         } else if let selectedChannel {

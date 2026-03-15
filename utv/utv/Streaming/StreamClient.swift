@@ -76,8 +76,10 @@ struct StreamClient {
     /// Resolve a Bonjour NWEndpoint to a host:port pair.
     private static func resolveEndpoint(_ endpoint: NWEndpoint) async throws -> (String, UInt16) {
         return try await withCheckedThrowingContinuation { continuation in
+            var resumed = false
             let connection = NWConnection(to: endpoint, using: .tcp)
             connection.stateUpdateHandler = { state in
+                guard !resumed else { return }
                 switch state {
                 case .ready:
                     if let innerEndpoint = connection.currentPath?.remoteEndpoint,
@@ -93,13 +95,16 @@ struct StreamClient {
                         @unknown default:
                             hostString = "\(host)"
                         }
+                        resumed = true
                         connection.cancel()
                         continuation.resume(returning: (hostString, port.rawValue))
                     } else {
+                        resumed = true
                         connection.cancel()
                         continuation.resume(throwing: ClientError.resolveFailed)
                     }
                 case .failed(let error):
+                    resumed = true
                     connection.cancel()
                     continuation.resume(throwing: error)
                 default:
