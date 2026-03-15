@@ -80,6 +80,106 @@ adblock-status:
     echo "==> Submodule versions:"
     git submodule status --cached | sed 's/^/  /'
 
+# Build, sign, and install tvOS app on a paired Apple TV
+deploy-tv:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    # --- Find paired Apple TV ---
+    DEVICE_JSON=$(mktemp /tmp/utv-devices-XXXXXX.json)
+    trap "rm -f $DEVICE_JSON" EXIT
+
+    xcrun devicectl list devices --json-output "$DEVICE_JSON" >/dev/null 2>&1
+
+    DEVICE_INFO=$(python3 - "$DEVICE_JSON" << 'PYEOF'
+    import json, sys, re
+
+    data = json.load(open(sys.argv[1]))
+    devices = data.get("result", {}).get("devices", [])
+
+    paired_tvs = [
+        d for d in devices
+        if d.get("hardwareProperties", {}).get("deviceType") == "appleTV"
+        and d.get("connectionProperties", {}).get("pairingState") == "paired"
+    ]
+
+    if len(paired_tvs) == 0:
+        print("Error: No paired Apple TV found.", file=sys.stderr)
+        print("Make sure your Apple TV is on and has been paired via Xcode.", file=sys.stderr)
+        sys.exit(1)
+
+    if len(paired_tvs) > 1:
+        names = [d.get("deviceProperties", {}).get("name", "Unknown") for d in paired_tvs]
+        print(f"Error: {len(paired_tvs)} Apple TVs paired: {', '.join(names)}", file=sys.stderr)
+        print("Turn off all but one before deploying.", file=sys.stderr)
+        sys.exit(1)
+
+    tv = paired_tvs[0]
+    name = tv.get("deviceProperties", {}).get("name", "Unknown")
+    hostnames = tv.get("connectionProperties", {}).get("potentialHostnames", [])
+
+    udid = None
+    for h in hostnames:
+        m = re.match(r'^([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})\.coredevice\.local$', h)
+        if m:
+            udid = m.group(1)
+            break
+
+    if not udid:
+        print("Error: Could not find device UDID in devicectl output.", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"{udid}\t{name}")
+    PYEOF
+    ) || exit 1
+
+    XCODE_DEVICE_ID=$(echo "$DEVICE_INFO" | cut -f1)
+    DEVICE_NAME=$(echo "$DEVICE_INFO" | cut -f2)
+
+    # --- Auto-detect DEVELOPMENT_TEAM ---
+    DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-}"
+    if [ -z "$DEVELOPMENT_TEAM" ]; then
+        DEVELOPMENT_TEAM=$(defaults read com.apple.dt.Xcode "IDEProvisioningTeamByIdentifier" 2>/dev/null | grep teamID | head -1 | sed 's/.*= //;s/;//;s/ //g')
+    fi
+    if [ -z "$DEVELOPMENT_TEAM" ]; then
+        echo "Error: Could not auto-detect DEVELOPMENT_TEAM"
+        echo "Set it via: DEVELOPMENT_TEAM=XXX just deploy-tv"
+        exit 1
+    fi
+
+    echo "=== Building utv for Apple TV ==="
+    echo "Device:      $DEVICE_NAME ($XCODE_DEVICE_ID)"
+    echo "Team:        $DEVELOPMENT_TEAM"
+    echo ""
+
+    # --- Build ---
+    xcodebuild \
+        -project utv/utv.xcodeproj \
+        -scheme utv-tv \
+        -destination "id=$XCODE_DEVICE_ID" \
+        -configuration Release \
+        -allowProvisioningUpdates \
+        -allowProvisioningDeviceRegistration \
+        CODE_SIGN_STYLE=Automatic \
+        DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM"
+
+    APP_PATH=$(xcodebuild -project utv/utv.xcodeproj -scheme utv-tv -configuration Release -showBuildSettings 2>/dev/null | grep ' BUILT_PRODUCTS_DIR' | awk '{print $3}')/utv.app
+    if [ ! -d "$APP_PATH" ]; then
+        echo "Error: Built app not found at $APP_PATH"
+        exit 1
+    fi
+
+    # --- Install ---
+    echo ""
+    echo "=== Installing on Apple TV ==="
+    xcrun devicectl device install app \
+        --device "$XCODE_DEVICE_ID" \
+        "$APP_PATH"
+
+    echo ""
+    echo "=== Done ==="
+    echo "utv installed on $DEVICE_NAME"
+
 # Test stream extraction: resolve a video ID to a stream URL via the local server
 test-stream videoID:
     #!/usr/bin/env bash
