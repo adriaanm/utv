@@ -1,16 +1,5 @@
 import Foundation
 
-#if canImport(WebKit)
-import WebKit
-import SwiftUI
-
-/// Identifies a consent sheet presentation. Using an `Identifiable` item
-/// instead of a plain `Bool` ensures SwiftUI always presents a fresh sheet.
-struct ConsentRequest: Identifiable {
-    let id = UUID()
-    let searchQuery: String?
-}
-
 /// Manages the YouTube GDPR consent cookie (SOCS) dynamically.
 ///
 /// On first launch (or after clearing cookies), shows a sheet with YouTube's
@@ -22,10 +11,12 @@ final class ConsentManager {
     static let shared = ConsentManager()
 
     private static let defaultsKey = "consent.socs"
-    private static let cookieDomain = ".youtube.com"
+    static let cookieDomain = ".youtube.com"
 
     /// Set to a non-nil value to present the consent sheet.
+    #if canImport(WebKit)
     var consentRequest: ConsentRequest?
+    #endif
 
     var socsCookieValue: String? {
         get { UserDefaults.standard.string(forKey: Self.defaultsKey) }
@@ -42,19 +33,7 @@ final class ConsentManager {
 
     private init() {}
 
-    // MARK: - Public API
-
-    /// Ensure we have a consent cookie. If one exists, re-inject it into the shared
-    /// WKWebView cookie store. Otherwise, show the consent sheet.
-    /// Pass a `searchQuery` to navigate to that channel in the consent view
-    /// (YouTube only shows the consent banner on actual page navigations).
-    func ensureConsent(searchQuery: String? = nil) async {
-        if let value = socsCookieValue {
-            await injectCookie(value: value)
-            return
-        }
-        consentRequest = ConsentRequest(searchQuery: searchQuery)
-    }
+    // MARK: - URLSession API (all platforms)
 
     /// Add SOCS cookie header to a URLRequest (for URLSession callers).
     func applyToRequest(_ request: inout URLRequest) {
@@ -65,6 +44,33 @@ final class ConsentManager {
         } else {
             request.setValue("\(existing); SOCS=\(value)", forHTTPHeaderField: "Cookie")
         }
+    }
+}
+
+// MARK: - WebKit-specific (macOS / iOS)
+
+#if canImport(WebKit)
+import WebKit
+import SwiftUI
+
+/// Identifies a consent sheet presentation. Using an `Identifiable` item
+/// instead of a plain `Bool` ensures SwiftUI always presents a fresh sheet.
+struct ConsentRequest: Identifiable {
+    let id = UUID()
+    let searchQuery: String?
+}
+
+extension ConsentManager {
+    /// Ensure we have a consent cookie. If one exists, re-inject it into the shared
+    /// WKWebView cookie store. Otherwise, show the consent sheet.
+    /// Pass a `searchQuery` to navigate to that channel in the consent view
+    /// (YouTube only shows the consent banner on actual page navigations).
+    func ensureConsent(searchQuery: String? = nil) async {
+        if let value = socsCookieValue {
+            await injectCookie(value: value)
+            return
+        }
+        consentRequest = ConsentRequest(searchQuery: searchQuery)
     }
 
     /// Extract the SOCS cookie from the WKWebView cookie store, persist it,
@@ -87,8 +93,6 @@ final class ConsentManager {
             await store.removeData(ofTypes: record.dataTypes, for: [record])
         }
     }
-
-    // MARK: - Private
 
     private func injectCookie(value: String) async {
         guard let cookie = HTTPCookie(properties: [

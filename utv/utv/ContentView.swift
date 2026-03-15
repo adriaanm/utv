@@ -171,6 +171,7 @@ struct ContentView: View {
         isAddingChannel = true
 
         Task {
+            #if canImport(WebKit)
             // If we don't have a consent cookie yet, show the consent sheet
             // and let the user consent before attempting the network request.
             if consentManager.needsConsent {
@@ -178,14 +179,21 @@ struct ContentView: View {
                 isAddingChannel = false
                 return
             }
+            #endif
 
             do {
                 let channel = try await feedService.addChannel(handle: handle)
                 selectedChannel = channel
-            } catch ChannelFeed.FeedError.consentRequired {
-                consentManager.consentRequest = ConsentRequest(searchQuery: handle)
             } catch {
+                #if canImport(WebKit)
+                if case ChannelFeed.FeedError.consentRequired = error {
+                    consentManager.consentRequest = ConsentRequest(searchQuery: handle)
+                } else {
+                    errorMessage = error.localizedDescription
+                }
+                #else
                 errorMessage = error.localizedDescription
+                #endif
             }
             isAddingChannel = false
         }

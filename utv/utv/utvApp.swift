@@ -11,12 +11,14 @@ struct utvApp: App {
         .defaultSize(width: 1280, height: 800)
         .commands {
             CommandGroup(after: .appSettings) {
+                #if canImport(WebKit)
                 Button("Clear Cookies & Re-consent") {
                     Task { @MainActor in
                         await ConsentManager.shared.clearAllCookies()
                         ConsentManager.shared.consentRequest = ConsentRequest(searchQuery: nil)
                     }
                 }
+                #endif
             }
         }
         #elseif os(iOS)
