@@ -29,9 +29,10 @@ struct StreamClient {
     @MainActor
     static func fetchChannels(server: ServerDiscovery.Server) async throws -> [RemoteChannel] {
         let (host, port) = try await resolveEndpoint(server.endpoint)
-        let url = URL(string: "http://\(host):\(port)/channels")!
+        let urlHost = formatHost(host)
+        let url = URL(string: "http://\(urlHost):\(port)/channels")!
 
-        logger.info("Fetching channels from \(host):\(port)")
+        logger.info("Fetching channels from \(urlHost):\(port)")
 
         let (data, response) = try await URLSession.shared.data(from: url)
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
@@ -47,9 +48,10 @@ struct StreamClient {
     @MainActor
     static func resolve(videoID: String, server: ServerDiscovery.Server) async throws -> StreamInfo {
         let (host, port) = try await resolveEndpoint(server.endpoint)
-        let url = URL(string: "http://\(host):\(port)/stream/\(videoID)")!
+        let urlHost = formatHost(host)
+        let url = URL(string: "http://\(urlHost):\(port)/stream/\(videoID)")!
 
-        logger.info("Requesting stream for \(videoID) from \(host):\(port)")
+        logger.info("Requesting stream for \(videoID) from \(urlHost):\(port)")
 
         let (data, response) = try await URLSession.shared.data(from: url)
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -67,8 +69,16 @@ struct StreamClient {
         let info = try JSONDecoder().decode(StreamInfo.self, from: data)
 
         // Rewrite localhost URLs to use the actual server host
-        let rewrittenURL = info.url.replacingOccurrences(of: "localhost", with: host)
+        let rewrittenURL = info.url.replacingOccurrences(of: "localhost", with: urlHost)
         return StreamInfo(url: rewrittenURL, videoID: info.videoID)
+    }
+
+    /// Wrap IPv6 addresses in square brackets for use in URLs.
+    private static func formatHost(_ host: String) -> String {
+        if host.contains(":") {
+            return "[\(host)]"
+        }
+        return host
     }
 
     // MARK: - Endpoint resolution
