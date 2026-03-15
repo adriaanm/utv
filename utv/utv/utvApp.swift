@@ -3,9 +3,22 @@ import SwiftData
 
 @main
 struct utvApp: App {
+    #if os(macOS)
+    @StateObject private var streamServer = StreamServer()
+    #endif
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                #if os(macOS)
+                .environmentObject(streamServer)
+                .task {
+                    streamServer.start()
+                }
+                #endif
+                #if os(tvOS)
+                .environmentObject(ServerDiscovery.shared)
+                #endif
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)

@@ -293,6 +293,7 @@ struct VideoListView: View {
                     VideoRow(video: video)
                 }
                 .buttonStyle(.plain)
+                #if !os(tvOS)
                 .contextMenu {
                     Button("Open in Browser") {
                         openInBrowser(video)
@@ -303,6 +304,7 @@ struct VideoListView: View {
                         }
                     }
                 }
+                #endif
                 .onAppear {
                     if video.videoID == sortedVideos.last?.videoID {
                         loadMore()
@@ -326,7 +328,7 @@ struct VideoListView: View {
         let url = URL(string: "https://www.youtube.com/watch?v=\(video.videoID)")!
         #if os(macOS)
         NSWorkspace.shared.open(url)
-        #else
+        #elseif os(iOS)
         UIApplication.shared.open(url)
         #endif
     }
@@ -406,6 +408,9 @@ struct PlayerView: View {
     let onBack: () -> Void
 
     var body: some View {
+        #if os(tvOS)
+        TVPlayerView(video: video, onBack: onBack)
+        #else
         VStack(spacing: 0) {
             WebPlayerView(
                 videoID: video.videoID,
@@ -417,7 +422,6 @@ struct PlayerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            #if os(macOS) || os(iOS)
             HStack {
                 Button {
                     onBack()
@@ -453,13 +457,6 @@ struct PlayerView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
             .background(.bar)
-            #endif
-        }
-        #if os(tvOS)
-        .onExitCommand { onBack() }
-        .onPlayPauseCommand {
-            // Toggle play/pause via JS — no coordinator reference needed,
-            // WKWebView is the first responder and handles it
         }
         #endif
     }
