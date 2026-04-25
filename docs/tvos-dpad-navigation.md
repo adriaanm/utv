@@ -4,11 +4,17 @@ Status: **phase 1 landed.** Host-side bridge (`UtvFocusHostView`) translates Sir
 
 ### What works on the watch page now
 
-- **Default focus is the `<video>` element.** Left/right seek (`±10s` on tap, `±5s` per 150ms while held), up/down poke the chrome row visible and hand off to nearest-neighbor focus.
+- **YouTube chrome is fully hidden.** `injectMaximizeCSS` adds `.ytp-chrome-bottom`, gradients, end-screen cards, and pause overlays to the hide list — the video plays alone on screen, with no YouTube buttons fighting the focus engine.
+- **Default focus is the `<video>` element.** Left/right seek (`±10s` on tap, `±5s` per 150ms while held). Tap select toggles play/pause; the dedicated remote play/pause button does the same.
+- **Custom overlay bar (built by the shim, not YouTube).** Pressing **down** on the video summons a 3-button row at the bottom: **CC** (tap = toggle on/off via `loadModule/unloadModule('captions')`; long-press = language picker over `getOption('captions','tracklist')`), **Quality** (tap = toggle between the two highest available levels via `setPlaybackQualityRange`), and **Audio** (tap = picker over `getAvailableAudioTracks()`, hidden when only one track exists). Pressing **up** from any overlay button hides the bar and refocuses the video. Auto-hides after 4s of no interaction.
+- **Pickers** (CC language, audio tracks) are centered modal lists drawn by the shim. Up/down navigates, select picks, left/right closes. Closing returns focus to the overlay button that opened it.
 - **Tap vs hold for left/right.** Host defers the action until release: <350ms → `move(dir)` (seek 10s on video, navigate otherwise); ≥350ms → repeating `holdTick(dir)` (scrub on video, repeat-nav otherwise). Implemented as a pair of timers in `UtvFocusHostView`.
-- **Tap vs long-press for select.** Tap → `activate()` (play/pause toggle if focused on the video; otherwise click the focused element). ≥650ms hold → `longPress()` which calls `openSettings()` (clicks `.ytp-settings-button` after poking chrome visible) when on the video, or just activates otherwise.
+- **Tap vs long-press for select.** Tap → `activate()` (play/pause if on video; click otherwise). ≥650ms hold → `longPress()` (CC button → language picker; video → show overlay; otherwise → click).
 - **Original audio track.** `preferOriginalAudio()` polls `#movie_player.getAvailableAudioTracks()` for ~20s after each `yt-navigate-finish`; when YouTube offers multiple tracks, switches to the one with `audioIsDefault: true`, falling back to a `displayName` containing "original". Avoids the auto-applied dub on multilingual videos.
-- **Chrome keepalive.** YouTube only paints `.ytp-chrome-bottom` on mouse activity. The shim synthesizes a `mousemove` on `#movie_player` whenever focus moves off the video, and re-pokes every 2s while a chrome button stays focused, so the bottom row doesn't fade out.
+
+### Why we own the chrome
+
+We tried surfacing YouTube's own `.ytp-chrome-bottom` row via synthesized mousemove + a 2s keepalive. It worked but was finicky — chrome faded under us, the focus engine landed on buttons that scrolled themselves in unwanted ways, and we had no control over which controls were reachable. Drawing our own minimal bar gives us a stable, large-target, tvOS-shaped UI and lets us drive YouTube purely through the player API rather than poking its DOM chrome.
 
 ## Why
 
@@ -33,9 +39,9 @@ The standard pattern (as used by [tvosbrowser](https://github.com/jvanakker/tvos
 - **Form fields.** When focus lands on an `<input>`, what does pressing select do? Pop a SwiftUI text-entry sheet? Forward to a UIKit `TVTextInputController`? YouTube's search box is the obvious test surface.
 - **Iframes.** YouTube uses `<iframe>` for embedded content (and shadow DOM throughout). Cross-origin iframes are not reachable from the parent's user script — we'd need to inject the focus shim into every frame via `WKUserScript` with `forMainFrameOnly: false`. Even then, shadow DOM walks need explicit `node.shadowRoot` traversal.
 - **Scroll containers.** Long lists scroll, but we never want the d-pad to scroll past a focusable element. Focus first, scroll the focused element into view second; only fall back to scroll-only when there's no next focusable in that direction.
-- **Player chrome.** ~~YouTube's player has its own keyboard handler (`k` for play/pause, `f` for fullscreen, arrows for seek). The bridge needs to map Siri Remote → those keys when focus is on the video element, instead of trying to walk DOM siblings.~~ Resolved: when focus is on the `<video>` we bypass the keyboard shim and drive `<video>.currentTime` / `<video>.{play,pause}` directly. Long-press select clicks `.ytp-settings-button` for quality / speed / audio submenus.
-- **Back button (`menu`).** YouTube's SPA pushes history. Should `menu` go back inside the SPA, or exit the WebView? Probably: SPA-back if `history.length > 1`, otherwise exit. Bridge to SwiftUI via a script-message handler.
-- **Video controls overlay.** ~~`.ytp-chrome-bottom` only appears on mouse move. The shim has to either emit synthetic mouse-move events on remote activity, or use the YouTube player API (`document.getElementById('movie_player').showControls()`).~~ Resolved: shim synthesizes a `mousemove` on `#movie_player` whenever focus moves off the video, with a 2s keepalive while a chrome button stays focused.
+- **Player chrome.** ~~YouTube's player has its own keyboard handler (`k` for play/pause, `f` for fullscreen, arrows for seek). The bridge needs to map Siri Remote → those keys when focus is on the video element, instead of trying to walk DOM siblings.~~ Resolved: when focus is on the `<video>` we bypass the keyboard shim and drive `<video>.currentTime` / `<video>.{play,pause}` directly. Captions / quality / audio tracks live on our own overlay bar, which talks to `#movie_player` via the player API (`getOption('captions',…)`, `setPlaybackQualityRange`, `setAudioTrack`).
+- **Back button (`menu`).** YouTube's SPA pushes history. Should `menu` go back inside the SPA, or exit the WebView? Probably: SPA-back if `history.length > 1`, otherwise exit. Bridge to SwiftUI via a script-message handler. Also: when a picker is open, `menu` should close the picker rather than pop the player view — needs a Swift-side cached "overlay open" flag so the host can decide synchronously whether to bubble the press to UIKit.
+- **Video controls overlay.** ~~`.ytp-chrome-bottom` only appears on mouse move.~~ Resolved differently: we hide YouTube's chrome entirely and draw our own. See "Why we own the chrome" above.
 - **Multilingual audio.** YouTube auto-applies the dubbed track for the user's UI locale on multilingual videos (e.g. an English video served with a French dub). The shim polls `getAvailableAudioTracks()` after each navigation and switches to the track marked `audioIsDefault: true`, falling back to a `displayName` containing "original".
 
 ### Alternatives considered
@@ -52,12 +58,15 @@ The current bet is on the JS shim because it's incremental (each fix is a small 
 
 ## Definition of done
 
-1. From a fresh launch on Apple TV, the user can navigate the YouTube watch page (cards, recommendations, like button, captions toggle, quality menu) using only the Siri Remote.
-2. Search box is reachable and triggers tvOS text entry.
-3. Player controls (play/pause, seek ±10s, fullscreen) respond to remote presses while focus is on the video.
-4. `menu` button exits the player back to a SwiftUI parent view rather than killing the app.
-5. No regressions on macOS — the shim is `#if os(tvOS)` only, or stays no-op when no `UIPressesEvent` handler is attached.
-6. Doc is rewritten as a guide ("how the focus shim works") once shipped, per [CLAUDE.md](../CLAUDE.md) working principles.
+1. ✅ Player controls (play/pause, seek ±10s, hold-to-scrub) respond to remote presses while focus is on the video.
+2. ✅ Captions toggle + language picker reachable via the custom overlay bar.
+3. ✅ Quality toggle reachable; tap cycles between top two available levels.
+4. ✅ Audio track picker reachable; original track auto-selected on multilingual videos.
+5. `menu` button closes any open picker / hides the overlay bar before exiting back to the SwiftUI parent view.
+6. ✅ No regressions on macOS — the shim is `#if os(tvOS)` only.
+7. Doc is rewritten as a guide ("how the focus shim + overlay work") once `menu` handling lands, per [CLAUDE.md](../CLAUDE.md) working principles.
+
+Search box / text entry and YouTube cards/recommendations are deliberately out of scope — the watch page on tvOS is minimal-by-design (`injectMaximizeCSS` hides everything but the video). Discovery happens in the native SwiftUI browser, not on the watch page.
 
 ## Out of scope
 
