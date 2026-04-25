@@ -1,19 +1,16 @@
-// utv tvOS d-pad focus shim + custom player chrome.
+// utv tvOS d-pad focus shim.
 //
 // The tvOS focus engine doesn't walk the DOM, so the Siri Remote can't
 // navigate inside a WKWebView on its own. This script keeps a "current
 // focused element" pointer in the page, draws an outline ring around it,
 // and exposes window._utvFocus.{move,activate,seekBy,holdTick,longPress}
-// that UtvFocusHostView calls from pressesBegan:/pressesEnded:.
+// that the native host view (UtvFocusHostView) calls from
+// pressesBegan:/pressesEnded:.
 //
-// Watch-page model: the <video> is the default focus, alone on screen —
-// YouTube's chrome is fully hidden by maximize CSS (WebPlayerView.swift).
-// Left/right seek; press down to summon our own minimal bar (CC / Quality
-// / Audio); press up to hide it. CC long-press opens a language picker;
-// Audio tap opens a track picker; Quality tap toggles between the two
-// highest available levels. Auto-hide after ~4s of no interaction.
-//
-// See docs/tvos-dpad-navigation.md.
+// Watch-page model: the <video> element is the default focus. Left/right
+// seek; up/down move out to the player chrome row (CC, settings, mute,
+// fullscreen, etc.). Tap select toggles play/pause; long-press select
+// opens the YouTube settings menu. See docs/tvos-dpad-navigation.md.
 
 (function () {
   if (window._utvFocus) return;
@@ -30,8 +27,7 @@
 
   var current = null;
   var rescanTimer = null;
-  var overlayHideTimer = null;
-  var pickerInvoker = null;
+  var chromeKeepaliveTimer = null;
 
   function visible(el) {
     if (el.disabled) return false;
@@ -58,9 +54,9 @@
     return { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
   }
 
-  function isVideo(el) { return !!(el && el.tagName === 'VIDEO'); }
-  function inOverlay(el) { return !!(el && el.closest && el.closest('#utv-overlay')); }
-  function inPicker(el)  { return !!(el && el.closest && el.closest('#utv-picker')); }
+  function isVideo(el) {
+    return !!(el && el.tagName === 'VIDEO');
+  }
 
   function setFocus(el) {
     if (current === el) return;
@@ -74,11 +70,42 @@
   }
 
   function pickInitial() {
+    // Watch page: focus the <video> so left/right seek immediately.
     var v = document.querySelector('video');
     if (v && visible(v)) { setFocus(v); return; }
     var list = scan();
     if (list.length === 0) { current = null; return; }
     setFocus(list[0]);
+  }
+
+  // YouTube only paints .ytp-chrome-bottom on mouse activity. Synthesize a
+  // mousemove on the player so the bottom button row becomes focusable when
+  // the user presses up from the video. Keep firing every 2s while focus
+  // sits on a chrome button so it doesn't fade out under us.
+  function pokeChrome() {
+    var player = document.getElementById('movie_player');
+    if (!player) return;
+    try {
+      var r = player.getBoundingClientRect();
+      var ev = new MouseEvent('mousemove', {
+        bubbles: true, cancelable: true,
+        clientX: r.left + r.width / 2,
+        clientY: r.bottom - 30,
+      });
+      player.dispatchEvent(ev);
+    } catch (e) {}
+  }
+
+  function startChromeKeepalive() {
+    if (chromeKeepaliveTimer) return;
+    chromeKeepaliveTimer = setInterval(function () {
+      if (!current || !current.closest || !current.closest('#movie_player')) {
+        clearInterval(chromeKeepaliveTimer);
+        chromeKeepaliveTimer = null;
+        return;
+      }
+      if (!isVideo(current)) pokeChrome();
+    }, 2000);
   }
 
   function nearest(dir) {
@@ -121,320 +148,23 @@
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + seconds));
   }
 
-  // ===== Custom overlay (CC / Quality / Audio) =====
-
-  function buildOverlay() {
-    if (document.getElementById('utv-overlay')) return;
-    var bar = document.createElement('div');
-    bar.id = 'utv-overlay';
-    bar.style.cssText = [
-      'position:fixed', 'left:0', 'right:0', 'bottom:0',
-      'display:none', 'justify-content:center', 'gap:32px',
-      'padding:60px 32px 80px',
-      'z-index:99999',
-      'background:linear-gradient(transparent, rgba(0,0,0,0.85))',
-      'pointer-events:auto',
-      'font-family:-apple-system,system-ui,sans-serif',
-    ].join(';');
-
-    function mkBtn(id, label) {
-      var b = document.createElement('button');
-      b.id = id;
-      b.tabIndex = 0;
-      b.textContent = label;
-      b.style.cssText = [
-        'padding:18px 36px',
-        'font-size:34px',
-        'font-weight:600',
-        'border-radius:14px',
-        'background:rgba(255,255,255,0.15)',
-        'color:white',
-        'border:none',
-        'min-width:180px',
-        'cursor:pointer',
-      ].join(';');
-      return b;
-    }
-
-    var bCc = mkBtn('utv-btn-cc', 'CC');
-    var bQuality = mkBtn('utv-btn-quality', 'Quality');
-    var bAudio = mkBtn('utv-btn-audio', 'Audio');
-
-    bCc.addEventListener('click',     function () { toggleCaptions(); refreshOverlay(); resetHideTimer(); });
-    bQuality.addEventListener('click', function () { toggleQuality();  refreshOverlay(); resetHideTimer(); });
-    bAudio.addEventListener('click',   function () { showAudioPicker(); });
-
-    bar.appendChild(bCc);
-    bar.appendChild(bQuality);
-    bar.appendChild(bAudio);
-    document.body.appendChild(bar);
-  }
-
-  function showOverlay() {
-    buildOverlay();
-    var bar = document.getElementById('utv-overlay');
-    bar.style.display = 'flex';
-    refreshOverlay();
-    setTimeout(function () {
-      var first = document.getElementById('utv-btn-cc');
-      if (first && visible(first)) { setFocus(first); return; }
-      // Fall back to whichever overlay button is visible.
-      var any = bar.querySelector('button:not([style*="display: none"])');
-      if (any) setFocus(any);
-    }, 50);
-    resetHideTimer();
-  }
-
-  function hideOverlay() {
-    var bar = document.getElementById('utv-overlay');
-    if (bar) bar.style.display = 'none';
-    if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
-    closePicker();
-  }
-
-  function resetHideTimer() {
-    if (overlayHideTimer) clearTimeout(overlayHideTimer);
-    overlayHideTimer = setTimeout(function () {
-      hideOverlay();
-      var v = document.querySelector('video');
-      if (v) setFocus(v);
-    }, 4000);
-  }
-
-  function refreshOverlay() {
-    var p = document.getElementById('movie_player');
-    if (!p) return;
-
-    var ccBtn = document.getElementById('utv-btn-cc');
-    if (ccBtn) {
-      var ccOn = false, ccLabel = 'CC';
-      try {
-        var t = p.getOption && p.getOption('captions', 'track');
-        ccOn = !!(t && Object.keys(t).length > 0);
-        if (ccOn && t.displayName) ccLabel = 'CC · ' + t.displayName;
-      } catch (e) {}
-      ccBtn.textContent = ccOn ? ccLabel : 'CC';
-      ccBtn.style.opacity = ccOn ? '1' : '0.7';
-    }
-
-    var qBtn = document.getElementById('utv-btn-quality');
-    if (qBtn) {
-      var levels = [];
-      try { levels = (p.getAvailableQualityLevels && p.getAvailableQualityLevels()) || []; } catch (e) {}
-      levels = levels.filter(function (q) { return q !== 'auto'; });
-      if (levels.length < 2) {
-        qBtn.style.display = 'none';
-      } else {
-        qBtn.style.display = '';
-        var cur = null;
-        try { cur = p.getPlaybackQuality && p.getPlaybackQuality(); } catch (e) {}
-        qBtn.textContent = qualityLabel(cur);
-      }
-    }
-
-    var aBtn = document.getElementById('utv-btn-audio');
-    if (aBtn) {
-      var tracks = [];
-      try { tracks = (p.getAvailableAudioTracks && p.getAvailableAudioTracks()) || []; } catch (e) {}
-      if (!tracks || tracks.length < 2) {
-        aBtn.style.display = 'none';
-      } else {
-        aBtn.style.display = '';
-        var atrack = null;
-        try { atrack = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
-        aBtn.textContent = (atrack && atrack.displayName) ? atrack.displayName : 'Audio';
-      }
-    }
-  }
-
-  function qualityLabel(q) {
-    var map = {
-      hd2160: '4K', hd1440: '1440p', hd1080: '1080p',
-      hd720:  '720p', large: '480p', medium: '360p',
-      small:  '240p', tiny:  '144p', auto:   'Auto',
-    };
-    return map[q] || (q || 'Quality');
-  }
-
-  function toggleQuality() {
-    var p = document.getElementById('movie_player');
-    if (!p || !p.getAvailableQualityLevels) return;
-    var levels = (p.getAvailableQualityLevels() || []).filter(function (q) { return q !== 'auto'; });
-    if (levels.length < 2) return;
-    var hi = levels[0], lo = levels[1];
-    var cur = null;
-    try { cur = p.getPlaybackQuality && p.getPlaybackQuality(); } catch (e) {}
-    var next = (cur === hi) ? lo : hi;
-    try {
-      if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(next, next);
-      else if (p.setPlaybackQuality) p.setPlaybackQuality(next);
-    } catch (e) {}
-  }
-
-  function toggleCaptions() {
-    var p = document.getElementById('movie_player');
-    if (!p) return;
-    try {
-      var t = p.getOption && p.getOption('captions', 'track');
-      if (t && Object.keys(t).length > 0) {
-        p.unloadModule && p.unloadModule('captions');
-        return;
-      }
-      p.loadModule && p.loadModule('captions');
-      // Pick a default track once the module finishes loading.
-      setTimeout(function () {
-        try {
-          var list = (p.getOption('captions', 'tracklist') || []);
-          if (list.length > 0) p.setOption('captions', 'track', list[0]);
-          refreshOverlay();
-        } catch (e) {}
-      }, 200);
-    } catch (e) {
-      // Fallback: click YouTube's CC button if the player API is uncooperative.
-      var btn = document.querySelector('.ytp-subtitles-button');
-      if (btn) btn.click();
-    }
-  }
-
-  function showCaptionsPicker() {
-    var p = document.getElementById('movie_player');
-    if (!p) return;
-    // The captions module is lazy — load it before reading the tracklist.
-    try { p.loadModule && p.loadModule('captions'); } catch (e) {}
-    setTimeout(function () {
-      var list = [];
-      try { list = (p.getOption('captions', 'tracklist') || []); } catch (e) {}
-      if (list.length === 0) return;
-      var items = [{ label: 'Off', value: null }];
-      for (var i = 0; i < list.length; i++) {
-        var t = list[i];
-        items.push({
-          label: t.displayName || t.languageName || t.languageCode || 'Unknown',
-          value: t,
-        });
-      }
-      showPicker(items, function (v) {
-        try {
-          if (v == null) p.unloadModule && p.unloadModule('captions');
-          else p.setOption('captions', 'track', v);
-        } catch (e) {}
-        refreshOverlay();
-      });
-    }, 200);
-  }
-
-  function showAudioPicker() {
-    var p = document.getElementById('movie_player');
-    if (!p || !p.getAvailableAudioTracks) return;
-    var list = [];
-    try { list = p.getAvailableAudioTracks() || []; } catch (e) {}
-    if (list.length < 2) return;
-    var items = list.map(function (t) {
-      return { label: t.displayName || t.name || t.id || 'Unknown', value: t };
-    });
-    showPicker(items, function (v) {
-      try { p.setAudioTrack(v); } catch (e) {}
-      refreshOverlay();
-    });
-  }
-
-  function showPicker(items, onPick) {
-    closePicker();
-    pickerInvoker = current;
-    if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
-
-    var modal = document.createElement('div');
-    modal.id = 'utv-picker';
-    modal.style.cssText = [
-      'position:fixed', 'left:50%', 'top:50%',
-      'transform:translate(-50%,-50%)',
-      'z-index:100000',
-      'background:rgba(0,0,0,0.92)', 'color:white',
-      'padding:24px', 'border-radius:18px',
-      'min-width:520px', 'max-height:70vh', 'overflow:auto',
-      'display:flex', 'flex-direction:column', 'gap:12px',
-      'font-family:-apple-system,system-ui,sans-serif',
-    ].join(';');
-
-    items.forEach(function (item) {
-      var b = document.createElement('button');
-      b.tabIndex = 0;
-      b.textContent = item.label;
-      b.style.cssText = [
-        'padding:18px 28px',
-        'font-size:30px',
-        'border-radius:10px',
-        'background:rgba(255,255,255,0.1)',
-        'color:white', 'border:none',
-        'text-align:left', 'cursor:pointer',
-      ].join(';');
-      b.addEventListener('click', function () {
-        try { onPick(item.value); } catch (e) {}
-        closePicker();
-      });
-      modal.appendChild(b);
-    });
-    document.body.appendChild(modal);
-    setTimeout(function () {
-      var first = modal.querySelector('button');
-      if (first) setFocus(first);
-    }, 50);
-  }
-
-  function closePicker() {
-    var m = document.getElementById('utv-picker');
-    if (m) m.remove();
-    var invoker = pickerInvoker;
-    pickerInvoker = null;
-    if (invoker && document.contains(invoker)) {
-      setFocus(invoker);
-    }
-    var bar = document.getElementById('utv-overlay');
-    if (bar && bar.style.display !== 'none') resetHideTimer();
-  }
-
-  // ===== Public API =====
-
   function move(dir) {
     if (isVideo(current)) {
       if (dir === 'left')  { seekBy(-10); return; }
       if (dir === 'right') { seekBy( 10); return; }
-      if (dir === 'down')  { showOverlay(); return; }
-      // up: nothing — nothing above the video
-      return;
-    }
-    if (inOverlay(current)) {
-      if (dir === 'up') {
-        hideOverlay();
-        var v = document.querySelector('video');
-        if (v) setFocus(v);
-        return;
-      }
-      if (dir === 'down') return;
-      nearest(dir);
-      resetHideTimer();
-      return;
-    }
-    if (inPicker(current)) {
-      if (dir === 'left' || dir === 'right') {
-        closePicker();
-        return;
-      }
-      nearest(dir);
+      // up/down: surface the chrome row and hand off to nearest().
+      pokeChrome();
+      // The chrome buttons need a frame to mount before they're focusable.
+      setTimeout(function () { nearest(dir); startChromeKeepalive(); }, 80);
       return;
     }
     nearest(dir);
   }
 
+  // Called repeatedly by the host while the user holds left or right.
   function holdTick(dir) {
     if (isVideo(current)) {
       seekBy(dir === 'right' ? 5 : -5);
-      return;
-    }
-    if (inOverlay(current) || inPicker(current)) {
-      // Hold on overlay/picker isn't meaningful — repeat the nav.
-      nearest(dir);
-      if (inOverlay(current)) resetHideTimer();
     } else {
       nearest(dir);
     }
@@ -447,27 +177,37 @@
       else                { try { current.pause(); } catch (e) {} }
       return;
     }
-    if (inOverlay(current)) resetHideTimer();
+    // Synthetic click + keydown(Enter) covers most listeners. Some sites bind
+    // to mousedown/mouseup separately — escalate later if YouTube needs it.
     try { current.click(); } catch (e) {}
     var ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true });
     current.dispatchEvent(ev);
   }
 
+  function openSettings() {
+    pokeChrome();
+    setTimeout(function () {
+      var btn = document.querySelector('.ytp-settings-button');
+      if (btn) {
+        btn.click();
+        // The settings panel itself is focusable once mounted; let the user
+        // navigate it with the d-pad. nearest() will pick it up on next move.
+      }
+    }, 80);
+  }
+
   function longPress() {
-    if (current && current.id === 'utv-btn-cc') {
-      showCaptionsPicker();
-      return;
+    if (isVideo(current) || (current && current.closest && current.closest('#movie_player'))) {
+      openSettings();
+    } else {
+      activate();
     }
-    if (isVideo(current)) {
-      showOverlay();
-      return;
-    }
-    activate();
   }
 
   // Audio-track preference: switch to the original (non-dubbed) track when
-  // YouTube offers multiple. Picks audioIsDefault, falling back to a
-  // displayName containing "original".
+  // YouTube offers multiple. The player exposes getAvailableAudioTracks /
+  // setAudioTrack; the original is marked audioIsDefault, falling back to
+  // a displayName containing "original".
   function preferOriginalAudio() {
     var p = document.getElementById('movie_player');
     if (!p || !p.getAvailableAudioTracks || !p.setAudioTrack) return;
@@ -510,13 +250,21 @@
   function bootstrap() {
     injectStyle();
     setTimeout(pickInitial, 600);
-    var attempts = 0;
+    // Audio tracks aren't available until the player initializes; poll for a
+    // while, then back off. Re-armed on yt-navigate-finish.
+    var audioAttempts = 0;
     var audioTimer = setInterval(function () {
       preferOriginalAudio();
-      if (++attempts > 40) clearInterval(audioTimer);
+      if (++audioAttempts > 40) clearInterval(audioTimer);
     }, 500);
     document.addEventListener('yt-navigate-finish', function () {
-      attempts = 0;
+      audioAttempts = 0;
+      if (!audioTimer) {
+        audioTimer = setInterval(function () {
+          preferOriginalAudio();
+          if (++audioAttempts > 40) { clearInterval(audioTimer); audioTimer = null; }
+        }, 500);
+      }
       setTimeout(pickInitial, 600);
     });
   }
@@ -543,8 +291,7 @@
     seekBy: seekBy,
     holdTick: holdTick,
     longPress: longPress,
-    showOverlay: showOverlay,
-    hideOverlay: hideOverlay,
+    openSettings: openSettings,
     preferOriginalAudio: preferOriginalAudio,
     rescan: pickInitial,
   };
