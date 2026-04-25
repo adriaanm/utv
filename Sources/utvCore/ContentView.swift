@@ -769,8 +769,20 @@ private struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 48) {
-                Text("utv")
-                    .font(.system(size: 80, weight: .heavy))
+                HStack(alignment: .lastTextBaseline) {
+                    Text("utv")
+                        .font(.system(size: 80, weight: .heavy))
+                    Spacer()
+                    NavigationLink {
+                        SearchView()
+                    } label: {
+                        Label("Search", systemImage: "magnifyingglass")
+                            .font(.title2)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 16)
+                    }
+                    .buttonStyle(.card)
+                }
 
                 channelRail
 
@@ -1054,6 +1066,68 @@ private func formatTimeTV(_ seconds: Double) -> String {
     return h > 0
         ? String(format: "%d:%02d:%02d", h, m, sec)
         : String(format: "%d:%02d", m, sec)
+}
+
+// MARK: - Search
+//
+// tvOS doesn't let apps bind to the Siri Remote's side mic button (system
+// reserves it for Siri). What it does give us: a focused TextField with the
+// on-screen keyboard up accepts mic-button dictation directly. So this view
+// auto-focuses the field on appear; pressing select opens the keyboard and
+// the side mic button dictates straight into it.
+
+private struct SearchView: View {
+    @StoredQuery(sort: \Video.publishedAt, order: .reverse) private var allVideos: [Video]
+    @State private var searchText: String = ""
+    @FocusState private var fieldFocused: Bool
+
+    private var filtered: [Video] {
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return [] }
+        return allVideos.filter { $0.title.localizedCaseInsensitiveContains(q) }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 32) {
+                TextField("Search videos", text: $searchText)
+                    .focused($fieldFocused)
+                    .font(.title2)
+                    .padding(.vertical, 8)
+
+                if searchText.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Filter by title")
+                            .font(.title3)
+                        Text("Press select to open the keyboard, then hold the mic button on the Siri Remote to dictate.")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 16)
+                } else if filtered.isEmpty {
+                    Text("No videos match \u{201C}\(searchText)\u{201D}.")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 16)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        ForEach(filtered) { video in
+                            NavigationLink {
+                                FullScreenPlayer(videoID: video.videoID, startAt: video.lastPosition, video: video)
+                            } label: {
+                                VideoRowTV(video: video, showChannel: true)
+                            }
+                            .buttonStyle(.card)
+                            .contextMenu { VideoMenu(video: video, allVideos: allVideos) }
+                        }
+                    }
+                }
+            }
+            .padding(64)
+        }
+        .navigationTitle("Search")
+        .onAppear { fieldFocused = true }
+    }
 }
 
 // MARK: - Player
