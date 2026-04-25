@@ -14,7 +14,7 @@ Status: **implemented (v1).** Both directions wired through MultipeerConnectivit
 ## Non-goals
 
 - iOS / iPad sync (later, if at all).
-- Backfilling video metadata across devices — each device runs its own `/videos`-tab scrape. Sync only moves user state (subscriptions + progress), not the cached YouTube grid.
+- Backfilling video metadata across devices via scraping — only the Mac runs the `/videos`-tab scrape. The Mac then ships the resulting catalog (title + publishedAt + thumbnail) to the TV inside the sync bundle, so the TV doesn't scrape YouTube itself.
 - Offline / "while you were away" sync. Both devices must be powered on and on the same network when the user invokes sync.
 - Encryption beyond what the transport gives us. This is a personal-use app on a home network.
 
@@ -53,7 +53,12 @@ Both sides exchange a single JSON `SyncBundle`. There's no incremental sync — 
       "watchPercentage": 87,
       "watchedAt": "2026-04-25T16:55:12Z",
       "lastPosition": 612.4,
-      "duration": 703.0
+      "duration": 703.0,
+      // Catalog fields. Set by the canonical sender (Mac); omitted by tvOS,
+      // which only contributes watch state.
+      "title": "Some title",
+      "publishedAt": "2026-04-22T09:00:00Z",
+      "thumbnailURL": "https://i.ytimg.com/..."
     }
   ],
   // Mac-only. The receiver applies it iff it currently has no SOCS cookie.
@@ -62,7 +67,7 @@ Both sides exchange a single JSON `SyncBundle`. There's no incremental sync — 
 }
 ```
 
-`videos` carries **only watch state**, not title/thumbnail/publishedAt. Each device's own `/videos` scrape populates that. If the receiver has never seen a `videoID`, it skips the entry — there's no point creating a bare Video record on the TV for something it hasn't browsed yet. (Caveat: the TV's first sync after install will receive a lot of skips; once the TV has done its own scrapes, subsequent syncs will land progress updates.)
+The Mac (canonical sender) ships **the full catalog**: every Video record, with title + publishedAt + thumbnailURL alongside watch state. The TV's per-channel video list is populated entirely from sync — the TV never scrapes YouTube. The TV reply still carries only videos with progress (its only contribution is watch state). When a `videoID` arrives on a side that has never seen it, the receiver inserts a new Video record iff the bundle carries the catalog fields *and* the `channelID` resolves locally; otherwise it skips. This means a Mac that hasn't yet scraped a channel can't be backfilled by the TV — but the TV scrapes nothing, so that direction never carries catalog data anyway.
 
 ### Exchange
 
@@ -97,7 +102,7 @@ Per `videoID` present on both sides:
 - `lastPosition`: take the value from whichever side had the higher `watchPercentage`. (Position only makes sense in the context of the same playback session.)
 - `duration`: take the player-measured value if either has one (>0); otherwise leave as-is.
 
-If the receiver has no record of the `videoID`, skip — see note above.
+If the receiver has no record of the `videoID` *and* the bundle carries catalog fields (title + publishedAt) *and* the `channelID` resolves locally, **insert** a new Video and apply the watch state. Otherwise skip — see note above.
 
 This is "last-write-wins per field, biased toward more-watched." It handles the common cases:
 - Watched something on TV → Mac shows it as watched.

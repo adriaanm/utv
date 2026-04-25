@@ -30,6 +30,12 @@ public struct SyncBundle: Codable, Sendable {
         public var watchedAt: Date?
         public var lastPosition: Double
         public var duration: Double
+        // Catalog fields. Sent by the canonical source (Mac) so the receiver
+        // can insert previously-unseen videos. Optional so a tvOS bundle (which
+        // only carries progress) decodes cleanly.
+        public var title: String?
+        public var publishedAt: Date?
+        public var thumbnailURL: String?
     }
 }
 
@@ -58,17 +64,23 @@ public enum SyncMerger {
             channels = nil
         }
 
-        // Only include videos with non-default progress; the rest is noise.
+        // Canonical sender (Mac) ships the full catalog so receivers can
+        // insert previously-unseen videos. Non-canonical (tvOS) ships only
+        // videos with progress — TV has no new catalog entries to contribute.
         let allVideos = try context.fetch(FetchDescriptor<Video>())
         let videos = allVideos.compactMap { v -> SyncBundle.VideoEntry? in
-            guard hasProgress(v), let chID = v.channel?.channelID else { return nil }
+            guard let chID = v.channel?.channelID else { return nil }
+            if !includeChannels && !hasProgress(v) { return nil }
             return SyncBundle.VideoEntry(
                 videoID: v.videoID,
                 channelID: chID,
                 watchPercentage: v.watchPercentage,
                 watchedAt: v.watchedAt,
                 lastPosition: v.lastPosition,
-                duration: v.duration
+                duration: v.duration,
+                title: includeChannels ? v.title : nil,
+                publishedAt: includeChannels ? v.publishedAt : nil,
+                thumbnailURL: includeChannels ? v.thumbnailURL : nil
             )
         }
 
@@ -158,6 +170,9 @@ public enum SyncMerger {
         stats inputStats: MergeStats
     ) throws -> MergeStats {
         var stats = inputStats
+        let allChannels = try context.fetch(FetchDescriptor<Channel>())
+        let channelsByID = Dictionary(uniqueKeysWithValues: allChannels.map { ($0.channelID, $0) })
+
         for entry in remote {
             let videoID = entry.videoID
             let descriptor = FetchDescriptor<Video>(predicate: Predicate<Video>({
@@ -169,12 +184,34 @@ public enum SyncMerger {
                     rhs: PredicateExpressions.build_Arg(videoID)
                 )
             }))
-            guard let local = try context.fetch(descriptor).first else {
-                stats.videosSkipped += 1
+            if let local = try context.fetch(descriptor).first {
+                if applyVideoMerge(remote: entry, into: local) {
+                    stats.videosUpdated += 1
+                }
                 continue
             }
-            if applyVideoMerge(remote: entry, into: local) {
+            // Insert when the canonical sender supplied catalog fields and
+            // the channel exists locally. Otherwise skip (legacy behavior —
+            // a progress-only entry from tvOS reaching a Mac that scraped
+            // first will land on the next sync).
+            if let title = entry.title,
+               let publishedAt = entry.publishedAt,
+               let channel = channelsByID[entry.channelID] {
+                let v = Video(
+                    videoID: entry.videoID,
+                    title: title,
+                    publishedAt: publishedAt,
+                    thumbnailURL: entry.thumbnailURL
+                )
+                v.watchPercentage = entry.watchPercentage
+                v.watchedAt = entry.watchedAt
+                v.lastPosition = entry.lastPosition
+                v.duration = entry.duration
+                v.channel = channel
+                context.insert(v)
                 stats.videosUpdated += 1
+            } else {
+                stats.videosSkipped += 1
             }
         }
         return stats
