@@ -1,4 +1,4 @@
-// utv tvOS d-pad focus shim + custom player chrome.
+// utv tvOS d-pad focus shim.
 //
 // The tvOS focus engine doesn't walk the DOM, so the Siri Remote can't
 // navigate inside a WKWebView on its own. This script keeps a "current
@@ -8,10 +8,10 @@
 //
 // Watch-page model: the <video> is the default focus, alone on screen —
 // YouTube's chrome is fully hidden by maximize CSS (WebPlayerView.swift).
-// Left/right seek; press down to summon our own minimal bar (CC / Quality
-// / Audio); press up to hide it. CC long-press opens a language picker;
-// Audio tap opens a track picker; Quality tap toggles between the two
-// highest available levels. Auto-hide after ~4s of no interaction.
+// Left/right seek; press down to ask the native side to show the player
+// controls overlay (CC / Quality / Audio). The overlay is drawn natively
+// in SwiftUI — see PlayerControlsOverlay.swift — and reaches back into
+// the page via the JSON state/apply functions exposed below.
 //
 // See docs/tvos-dpad-navigation.md.
 
@@ -30,8 +30,6 @@
 
   var current = null;
   var rescanTimer = null;
-  var overlayHideTimer = null;
-  var pickerInvoker = null;
 
   function visible(el) {
     if (el.disabled) return false;
@@ -59,8 +57,6 @@
   }
 
   function isVideo(el) { return !!(el && el.tagName === 'VIDEO'); }
-  function inOverlay(el) { return !!(el && el.closest && el.closest('#utv-overlay')); }
-  function inPicker(el)  { return !!(el && el.closest && el.closest('#utv-picker')); }
 
   function setFocus(el) {
     if (current === el) return;
@@ -121,277 +117,26 @@
     v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + seconds));
   }
 
-  // ===== Custom overlay (CC / Quality / Audio) =====
-
-  function buildOverlay() {
-    if (document.getElementById('utv-overlay')) return;
-    var bar = document.createElement('div');
-    bar.id = 'utv-overlay';
-    bar.style.cssText = [
-      'position:fixed', 'left:0', 'right:0', 'bottom:0',
-      'display:none', 'justify-content:center', 'gap:32px',
-      'padding:60px 32px 80px',
-      'z-index:99999',
-      'background:linear-gradient(transparent, rgba(0,0,0,0.85))',
-      'pointer-events:auto',
-      'font-family:-apple-system,system-ui,sans-serif',
-    ].join(';');
-
-    function mkBtn(id, label) {
-      var b = document.createElement('button');
-      b.id = id;
-      b.tabIndex = 0;
-      b.textContent = label;
-      b.style.cssText = [
-        'padding:18px 36px',
-        'font-size:34px',
-        'font-weight:600',
-        'border-radius:14px',
-        'background:rgba(255,255,255,0.15)',
-        'color:white',
-        'border:none',
-        'min-width:180px',
-        'cursor:pointer',
-      ].join(';');
-      return b;
-    }
-
-    var bCc = mkBtn('utv-btn-cc', 'CC');
-    var bQuality = mkBtn('utv-btn-quality', 'Quality');
-    var bAudio = mkBtn('utv-btn-audio', 'Audio');
-
-    bCc.addEventListener('click',     function () { toggleCaptions(); refreshOverlay(); resetHideTimer(); });
-    bQuality.addEventListener('click', function () { toggleQuality();  refreshOverlay(); resetHideTimer(); });
-    bAudio.addEventListener('click',   function () { showAudioPicker(); });
-
-    bar.appendChild(bCc);
-    bar.appendChild(bQuality);
-    bar.appendChild(bAudio);
-    document.body.appendChild(bar);
-  }
-
-  function showOverlay() {
-    buildOverlay();
-    var bar = document.getElementById('utv-overlay');
-    bar.style.display = 'flex';
-    refreshOverlay();
-    setTimeout(function () {
-      var first = document.getElementById('utv-btn-cc');
-      if (first && visible(first)) { setFocus(first); return; }
-      // Fall back to whichever overlay button is visible.
-      var any = bar.querySelector('button:not([style*="display: none"])');
-      if (any) setFocus(any);
-    }, 50);
-    resetHideTimer();
-  }
-
-  function hideOverlay() {
-    var bar = document.getElementById('utv-overlay');
-    if (bar) bar.style.display = 'none';
-    if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
-    closePicker();
-  }
-
-  function resetHideTimer() {
-    if (overlayHideTimer) clearTimeout(overlayHideTimer);
-    overlayHideTimer = setTimeout(function () {
-      hideOverlay();
-      var v = document.querySelector('video');
-      if (v) setFocus(v);
-    }, 4000);
-  }
-
-  function refreshOverlay() {
-    var p = document.getElementById('movie_player');
-    if (!p) return;
-
-    var ccBtn = document.getElementById('utv-btn-cc');
-    if (ccBtn) {
-      var ccOn = false, ccLabel = 'CC';
-      try {
-        var t = p.getOption && p.getOption('captions', 'track');
-        ccOn = !!(t && Object.keys(t).length > 0);
-        if (ccOn && t.displayName) ccLabel = 'CC · ' + t.displayName;
-      } catch (e) {}
-      ccBtn.textContent = ccOn ? ccLabel : 'CC';
-      ccBtn.style.opacity = ccOn ? '1' : '0.7';
-    }
-
-    var qBtn = document.getElementById('utv-btn-quality');
-    if (qBtn) {
-      var levels = [];
-      try { levels = (p.getAvailableQualityLevels && p.getAvailableQualityLevels()) || []; } catch (e) {}
-      levels = levels.filter(function (q) { return q !== 'auto'; });
-      if (levels.length < 2) {
-        qBtn.style.display = 'none';
-      } else {
-        qBtn.style.display = '';
-        var cur = null;
-        try { cur = p.getPlaybackQuality && p.getPlaybackQuality(); } catch (e) {}
-        qBtn.textContent = qualityLabel(cur);
-      }
-    }
-
-    var aBtn = document.getElementById('utv-btn-audio');
-    if (aBtn) {
-      var tracks = [];
-      try { tracks = (p.getAvailableAudioTracks && p.getAvailableAudioTracks()) || []; } catch (e) {}
-      if (!tracks || tracks.length < 2) {
-        aBtn.style.display = 'none';
-      } else {
-        aBtn.style.display = '';
-        var atrack = null;
-        try { atrack = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
-        aBtn.textContent = (atrack && atrack.displayName) ? atrack.displayName : 'Audio';
-      }
-    }
-  }
-
-  function qualityLabel(q) {
-    var map = {
-      hd2160: '4K', hd1440: '1440p', hd1080: '1080p',
-      hd720:  '720p', large: '480p', medium: '360p',
-      small:  '240p', tiny:  '144p', auto:   'Auto',
-    };
-    return map[q] || (q || 'Quality');
-  }
-
-  function toggleQuality() {
-    var p = document.getElementById('movie_player');
-    if (!p || !p.getAvailableQualityLevels) return;
-    var levels = (p.getAvailableQualityLevels() || []).filter(function (q) { return q !== 'auto'; });
-    if (levels.length < 2) return;
-    var hi = levels[0], lo = levels[1];
-    var cur = null;
-    try { cur = p.getPlaybackQuality && p.getPlaybackQuality(); } catch (e) {}
-    var next = (cur === hi) ? lo : hi;
+  function postNative(name, body) {
     try {
-      if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(next, next);
-      else if (p.setPlaybackQuality) p.setPlaybackQuality(next);
+      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers[name];
+      if (h) h.postMessage(body);
     } catch (e) {}
   }
 
-  function toggleCaptions() {
-    var p = document.getElementById('movie_player');
-    if (!p) return;
-    try {
-      var t = p.getOption && p.getOption('captions', 'track');
-      if (t && Object.keys(t).length > 0) {
-        p.unloadModule && p.unloadModule('captions');
-        return;
-      }
-      p.loadModule && p.loadModule('captions');
-      // Pick a default track once the module finishes loading.
-      setTimeout(function () {
-        try {
-          var list = (p.getOption('captions', 'tracklist') || []);
-          if (list.length > 0) p.setOption('captions', 'track', list[0]);
-          refreshOverlay();
-        } catch (e) {}
-      }, 200);
-    } catch (e) {
-      // Fallback: click YouTube's CC button if the player API is uncooperative.
-      var btn = document.querySelector('.ytp-subtitles-button');
-      if (btn) btn.click();
+  function log() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) {
+      var a = arguments[i];
+      try { parts.push(typeof a === 'string' ? a : JSON.stringify(a)); }
+      catch (e) { parts.push(String(a)); }
     }
+    var line = parts.join(' ');
+    try { console.log('[utv-shim]', line); } catch (e) {}
+    postNative('utvLog', line);
   }
 
-  function showCaptionsPicker() {
-    var p = document.getElementById('movie_player');
-    if (!p) return;
-    // The captions module is lazy — load it before reading the tracklist.
-    try { p.loadModule && p.loadModule('captions'); } catch (e) {}
-    setTimeout(function () {
-      var list = [];
-      try { list = (p.getOption('captions', 'tracklist') || []); } catch (e) {}
-      if (list.length === 0) return;
-      var items = [{ label: 'Off', value: null }];
-      for (var i = 0; i < list.length; i++) {
-        var t = list[i];
-        items.push({
-          label: t.displayName || t.languageName || t.languageCode || 'Unknown',
-          value: t,
-        });
-      }
-      showPicker(items, function (v) {
-        try {
-          if (v == null) p.unloadModule && p.unloadModule('captions');
-          else p.setOption('captions', 'track', v);
-        } catch (e) {}
-        refreshOverlay();
-      });
-    }, 200);
-  }
-
-  function showAudioPicker() {
-    var p = document.getElementById('movie_player');
-    if (!p || !p.getAvailableAudioTracks) return;
-    var list = [];
-    try { list = p.getAvailableAudioTracks() || []; } catch (e) {}
-    if (list.length < 2) return;
-    var items = list.map(function (t) {
-      return { label: t.displayName || t.name || t.id || 'Unknown', value: t };
-    });
-    showPicker(items, function (v) {
-      try { p.setAudioTrack(v); } catch (e) {}
-      refreshOverlay();
-    });
-  }
-
-  function showPicker(items, onPick) {
-    closePicker();
-    pickerInvoker = current;
-    if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null; }
-
-    var modal = document.createElement('div');
-    modal.id = 'utv-picker';
-    modal.style.cssText = [
-      'position:fixed', 'left:50%', 'top:50%',
-      'transform:translate(-50%,-50%)',
-      'z-index:100000',
-      'background:rgba(0,0,0,0.92)', 'color:white',
-      'padding:24px', 'border-radius:18px',
-      'min-width:520px', 'max-height:70vh', 'overflow:auto',
-      'display:flex', 'flex-direction:column', 'gap:12px',
-      'font-family:-apple-system,system-ui,sans-serif',
-    ].join(';');
-
-    items.forEach(function (item) {
-      var b = document.createElement('button');
-      b.tabIndex = 0;
-      b.textContent = item.label;
-      b.style.cssText = [
-        'padding:18px 28px',
-        'font-size:30px',
-        'border-radius:10px',
-        'background:rgba(255,255,255,0.1)',
-        'color:white', 'border:none',
-        'text-align:left', 'cursor:pointer',
-      ].join(';');
-      b.addEventListener('click', function () {
-        try { onPick(item.value); } catch (e) {}
-        closePicker();
-      });
-      modal.appendChild(b);
-    });
-    document.body.appendChild(modal);
-    setTimeout(function () {
-      var first = modal.querySelector('button');
-      if (first) setFocus(first);
-    }, 50);
-  }
-
-  function closePicker() {
-    var m = document.getElementById('utv-picker');
-    if (m) m.remove();
-    var invoker = pickerInvoker;
-    pickerInvoker = null;
-    if (invoker && document.contains(invoker)) {
-      setFocus(invoker);
-    }
-    var bar = document.getElementById('utv-overlay');
-    if (bar && bar.style.display !== 'none') resetHideTimer();
-  }
+  function showNativeOverlay() { postNative('utvOverlay', 'show'); }
 
   // ===== Public API =====
 
@@ -399,28 +144,8 @@
     if (isVideo(current)) {
       if (dir === 'left')  { seekBy(-10); return; }
       if (dir === 'right') { seekBy( 10); return; }
-      if (dir === 'down')  { showOverlay(); return; }
+      if (dir === 'down')  { showNativeOverlay(); return; }
       // up: nothing — nothing above the video
-      return;
-    }
-    if (inOverlay(current)) {
-      if (dir === 'up') {
-        hideOverlay();
-        var v = document.querySelector('video');
-        if (v) setFocus(v);
-        return;
-      }
-      if (dir === 'down') return;
-      nearest(dir);
-      resetHideTimer();
-      return;
-    }
-    if (inPicker(current)) {
-      if (dir === 'left' || dir === 'right') {
-        closePicker();
-        return;
-      }
-      nearest(dir);
       return;
     }
     nearest(dir);
@@ -429,12 +154,6 @@
   function holdTick(dir) {
     if (isVideo(current)) {
       seekBy(dir === 'right' ? 5 : -5);
-      return;
-    }
-    if (inOverlay(current) || inPicker(current)) {
-      // Hold on overlay/picker isn't meaningful — repeat the nav.
-      nearest(dir);
-      if (inOverlay(current)) resetHideTimer();
     } else {
       nearest(dir);
     }
@@ -447,52 +166,452 @@
       else                { try { current.pause(); } catch (e) {} }
       return;
     }
-    if (inOverlay(current)) resetHideTimer();
     try { current.click(); } catch (e) {}
     var ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true });
     current.dispatchEvent(ev);
   }
 
   function longPress() {
-    if (current && current.id === 'utv-btn-cc') {
-      showCaptionsPicker();
-      return;
-    }
-    if (isVideo(current)) {
-      showOverlay();
-      return;
-    }
+    if (isVideo(current)) { showNativeOverlay(); return; }
     activate();
   }
 
-  // Audio-track preference: switch to the original (non-dubbed) track when
-  // YouTube offers multiple. Picks audioIsDefault, falling back to a
-  // displayName containing "original".
-  function preferOriginalAudio() {
+  // ===== Native-overlay helpers =====
+  //
+  // The SwiftUI overlay calls these via evaluateJavaScript and decodes the
+  // returned JSON. Track objects are stashed in module-local caches so we
+  // can re-apply them by index without round-tripping opaque player handles
+  // through the bridge.
+
+  var _captionTracksCache = [];
+  var _audioTracksCache = [];
+
+  function captionsState() {
     var p = document.getElementById('movie_player');
-    if (!p || !p.getAvailableAudioTracks || !p.setAudioTrack) return;
-    var tracks;
-    try { tracks = p.getAvailableAudioTracks(); } catch (e) { return; }
-    if (!tracks || tracks.length < 2) return;
-
+    var state = { on: false, currentIndex: null, tracks: [] };
+    if (!p) { log('captionsState: no #movie_player'); return JSON.stringify(state); }
+    try { p.loadModule && p.loadModule('captions'); } catch (e) {}
+    var list = [];
+    try { list = p.getOption('captions', 'tracklist') || []; } catch (e) {}
+    _captionTracksCache = list;
+    state.tracks = list.map(function (t) {
+      return {
+        displayName: (t && (t.displayName || t.languageName || t.languageCode)) || 'Unknown',
+        languageCode: (t && t.languageCode) || '',
+      };
+    });
     var cur = null;
-    try { cur = p.getAudioTrack(); } catch (e) {}
-    if (cur && cur.audioIsDefault) return;
-
-    var orig = null;
-    for (var i = 0; i < tracks.length; i++) {
-      if (tracks[i] && tracks[i].audioIsDefault) { orig = tracks[i]; break; }
-    }
-    if (!orig) {
-      for (var j = 0; j < tracks.length; j++) {
-        var t = tracks[j];
-        var name = ((t && (t.displayName || t.name)) || '').toString().toLowerCase();
-        if (name.indexOf('original') !== -1) { orig = t; break; }
+    try { cur = p.getOption('captions', 'track'); } catch (e) {}
+    if (cur && Object.keys(cur).length > 0) {
+      state.on = true;
+      var curCode = cur.languageCode || '';
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && (list[i].languageCode || '') === curCode) {
+          state.currentIndex = i;
+          break;
+        }
       }
     }
-    if (orig) {
-      try { p.setAudioTrack(orig); } catch (e) {}
+    log('captionsState ->', { on: state.on, n: state.tracks.length, currentIndex: state.currentIndex });
+    return JSON.stringify(state);
+  }
+
+  function applyCaptions(index) {
+    var p = document.getElementById('movie_player');
+    if (!p) return;
+    if (index == null || index < 0) {
+      try { p.unloadModule && p.unloadModule('captions'); } catch (e) {}
+      return;
     }
+    var t = _captionTracksCache[index];
+    if (!t) return;
+    try {
+      p.loadModule && p.loadModule('captions');
+      p.setOption('captions', 'track', t);
+    } catch (e) {}
+  }
+
+  // YouTube's player exposes two quality APIs that disagree on tvOS WebKit:
+  // `getAvailableQualityLevels()` (codes like "hd1080") returns a stale one-
+  // element list, but `getAvailableQualityLabels()` (human strings like
+  // "1080p60") and `getAvailableQualityData()` (objects with both) return the
+  // full ladder. We prefer the data form so we can show the label to the user
+  // while still passing the code to setPlaybackQualityRange.
+  function qualityState() {
+    var p = document.getElementById('movie_player');
+    var state = { current: null, currentLabel: null, levels: [] };
+    if (!p) { log('qualityState: no #movie_player'); return JSON.stringify(state); }
+    var data = [];
+    try {
+      data = (p.getAvailableQualityData && p.getAvailableQualityData()) || [];
+    } catch (e) { log('qualityState: getAvailableQualityData threw', e && e.message); }
+    if (data.length > 0) {
+      state.levels = data.map(function (d) {
+        return {
+          quality: d && (d.quality || d.qualityLevel) || null,
+          label: d && (d.qualityLabel || d.label) || null,
+        };
+      }).filter(function (l) { return l.quality && l.quality !== 'auto'; });
+    } else {
+      var levels = [];
+      try { levels = (p.getAvailableQualityLevels && p.getAvailableQualityLevels()) || []; } catch (e) {}
+      var labels = [];
+      try { labels = (p.getAvailableQualityLabels && p.getAvailableQualityLabels()) || []; } catch (e) {}
+      state.levels = levels.map(function (q, i) {
+        return { quality: q, label: labels[i] || null };
+      }).filter(function (l) { return l.quality !== 'auto'; });
+    }
+    try { state.current = p.getPlaybackQuality && p.getPlaybackQuality(); } catch (e) {}
+    try { state.currentLabel = p.getPlaybackQualityLabel && p.getPlaybackQualityLabel(); } catch (e) {}
+    log('qualityState ->', state);
+    return JSON.stringify(state);
+  }
+
+  function applyQuality(level) {
+    var p = document.getElementById('movie_player');
+    if (!p || !level) return;
+    try {
+      if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(level, level);
+      else if (p.setPlaybackQuality) p.setPlaybackQuality(level);
+    } catch (e) {}
+  }
+
+  // Audio track availability is populated lazily — `getAvailableAudioTracks()`
+  // returns only the currently-selected track immediately after navigation,
+  // and the alternative tracks (e.g. original-language vs dub) appear seconds
+  // later. The picker reads from this cache, which is grown by a background
+  // poll started in bootstrap() and on yt-navigate-finish.
+  var _audioPollTimer = null;
+  var _audioDefaultApplied = false;
+  function trackBrief(t) {
+    if (!t) return null;
+    return {
+      id: t.id || null,
+      displayName: t.displayName || t.name || null,
+      audioIsDefault: !!t.audioIsDefault,
+      languageCode: t.languageCode || null,
+    };
+  }
+
+  // YouTube's #movie_player.getAvailableAudioTracks() returns [] on tvOS
+  // WebKit even when the page response carries every language alternate. We
+  // synthesize the tracklist by walking getPlayerResponse().streamingData.
+  // adaptiveFormats[*].audioTrack and deduping by track id (the same id
+  // appears once per audio bitrate — itag 140/249/250/251 etc).
+  function tracksFromPlayerResponse() {
+    var p = document.getElementById('movie_player');
+    if (!p || !p.getPlayerResponse) return [];
+    var pr = null;
+    try { pr = p.getPlayerResponse(); } catch (e) { return []; }
+    if (!pr || !pr.streamingData || !pr.streamingData.adaptiveFormats) return [];
+    var seen = {};
+    var out = [];
+    var fmts = pr.streamingData.adaptiveFormats;
+    for (var i = 0; i < fmts.length; i++) {
+      var f = fmts[i];
+      if (!f || !f.audioTrack || !f.audioTrack.id) continue;
+      // Skip DRC variants; we want one entry per language. DRC is a
+      // separate `isDrc:true` mix YouTube ships alongside the regular one
+      // and would just appear as a duplicate in the picker.
+      if (f.isDrc) continue;
+      var id = f.audioTrack.id;
+      if (seen[id]) continue;
+      seen[id] = true;
+      // Preserve the raw audioTrack object — setAudioTrack may rely on
+      // identity / additional fields (lang, displayName) that we'd lose if
+      // we forwarded only the brief.
+      out.push({
+        displayName: f.audioTrack.displayName || id,
+        id: id,
+        audioIsDefault: !!f.audioTrack.audioIsDefault,
+        isAutoDubbed: !!f.audioTrack.isAutoDubbed,
+        _raw: f.audioTrack,
+      });
+    }
+    return out;
+  }
+
+  // Fallback when setAudioTrack is a no-op: navigate to the watch URL with
+  // the undocumented `audio_track` query param. This forces YouTube to
+  // re-resolve playback with the requested track id; the shim re-bootstraps
+  // on the new page. We preserve the seek offset via `t=<seconds>s`.
+  function reloadWithAudioTrack(trackId) {
+    var p = document.getElementById('movie_player');
+    var v = document.querySelector('video');
+    var data = null;
+    try { data = p && p.getVideoData && p.getVideoData(); } catch (e) {}
+    var videoId = data && data.video_id;
+    if (!videoId) { log('reloadWithAudioTrack: no video_id'); return false; }
+    var t = (v && isFinite(v.currentTime)) ? Math.max(0, Math.floor(v.currentTime)) : 0;
+    var url = 'https://www.youtube.com/watch?v=' + encodeURIComponent(videoId)
+            + '&t=' + t + 's'
+            + '&audio_track=' + encodeURIComponent(trackId);
+    log('reloadWithAudioTrack: navigating to', url);
+    location.href = url;
+    return true;
+  }
+  function captureAudioTracks() {
+    var p = document.getElementById('movie_player');
+    if (!p) { log('captureAudioTracks: no #movie_player'); return; }
+    var list = [];
+    if (p.getAvailableAudioTracks) {
+      try { list = p.getAvailableAudioTracks() || []; }
+      catch (e) { log('captureAudioTracks: getAvailable threw', e && e.message); }
+    }
+    // Fallback: tvOS WebKit's #movie_player.getAvailableAudioTracks() returns
+    // [] even when the page response carries every language alternate. The
+    // canonical list lives in getPlayerResponse().streamingData.adaptiveFormats
+    // — synthesize the tracklist from there so the picker has entries and the
+    // one-shot snap has a target to apply.
+    if (list.length === 0) {
+      var alt = tracksFromPlayerResponse();
+      if (alt.length > 0) {
+        log('captureAudioTracks: API empty; using playerResponse fallback (n=' + alt.length + ')');
+        list = alt;
+      }
+    }
+    if (list.length > _audioTracksCache.length) {
+      _audioTracksCache = list;
+      log('captureAudioTracks: cache grew to', list.length, list.map(trackBrief));
+    }
+    // One-shot: as soon as we have more than one audio track, snap playback to
+    // the original (`audioIsDefault: true`) one if it isn't already current.
+    // YouTube otherwise auto-applies a localized dub based on geo / UI locale.
+    // Polling-loop "keep enforcing" was unreliable and racy with user picks;
+    // this fires exactly once per navigation, then defers to the user via the
+    // Audio picker.
+    if (!_audioDefaultApplied && list.length >= 2 && p.setAudioTrack) {
+      var cur = null;
+      try { cur = p.getAudioTrack(); } catch (e) {}
+      log('one-shot default check: cur=', trackBrief(cur));
+      if (!cur || !cur.audioIsDefault) {
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && list[i].audioIsDefault) {
+            log('one-shot default: applying', trackBrief(list[i]));
+            try { p.setAudioTrack(list[i]); }
+            catch (e) { log('one-shot default: setAudioTrack threw', e && e.message); }
+            break;
+          }
+        }
+      }
+      _audioDefaultApplied = true;
+    }
+  }
+  function startAudioPoll() {
+    if (_audioPollTimer) clearInterval(_audioPollTimer);
+    _audioTracksCache = [];
+    _audioDefaultApplied = false;
+    var attempts = 0;
+    _audioPollTimer = setInterval(function () {
+      captureAudioTracks();
+      if (++attempts > 60) {
+        clearInterval(_audioPollTimer);
+        _audioPollTimer = null;
+      }
+    }, 500);
+  }
+
+  function audioState() {
+    captureAudioTracks();
+    var p = document.getElementById('movie_player');
+    var state = { currentIndex: null, tracks: [] };
+    if (!p) { log('audioState: no #movie_player'); return JSON.stringify(state); }
+    var list = _audioTracksCache;
+    state.tracks = list.map(function (t) {
+      return {
+        displayName: (t && (t.displayName || t.name || t.id)) || 'Unknown',
+        audioIsDefault: !!(t && t.audioIsDefault),
+      };
+    });
+    var cur = null;
+    try { cur = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
+    if (cur) {
+      var curId = cur.id || cur.displayName;
+      for (var i = 0; i < list.length; i++) {
+        var lid = list[i] && (list[i].id || list[i].displayName);
+        if (lid && lid === curId) { state.currentIndex = i; break; }
+      }
+    }
+    log('audioState ->', { cur: trackBrief(cur), cacheLen: list.length, currentIndex: state.currentIndex });
+    return JSON.stringify(state);
+  }
+
+  function applyAudio(index) {
+    var p = document.getElementById('movie_player');
+    if (!p || index == null || index < 0) { log('applyAudio: bad arg', index); return; }
+    var t = _audioTracksCache[index];
+    if (!t) { log('applyAudio: cache miss', index, 'cacheLen=', _audioTracksCache.length); return; }
+    var before = null;
+    try { before = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
+    log('applyAudio: applying', trackBrief(t), 'before=', trackBrief(before));
+    // Suppress the one-shot default-snap so a user pick made early in the
+    // poll window doesn't get clobbered by the auto-default a moment later.
+    _audioDefaultApplied = true;
+    var threw = false;
+    try { p.setAudioTrack(t._raw || t); }
+    catch (e) { threw = true; log('applyAudio: setAudioTrack threw', e && e.message); }
+    // Verify after a tick: if setAudioTrack didn't actually switch the active
+    // track, fall back to a full reload with audio_track URL param. The tvOS
+    // YouTube player exposes the API but doesn't actually know how to switch
+    // tracks the alternate exists only in playerResponse.
+    setTimeout(function () {
+      var after = null;
+      try { after = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
+      var afterId = after && (after.id || after.displayName);
+      log('applyAudio: after setAudioTrack', trackBrief(after));
+      if (threw || !afterId || afterId !== t.id) {
+        log('applyAudio: setAudioTrack did not switch (afterId=' + afterId + ' want=' + t.id + ') — reloading with audio_track');
+        reloadWithAudioTrack(t.id);
+      }
+    }, 400);
+  }
+
+  // Diagnostic dump of #movie_player and the underlying <video>. Wired to the
+  // Audio button so we can inspect API surface on real device runs without
+  // remote inspector access. Returns "ok"/"missing" for the caller.
+  function probePlayer() {
+    var p = document.getElementById('movie_player');
+    if (!p) { log('probe: no #movie_player'); return 'missing'; }
+    var keys = [];
+    try {
+      keys = Object.keys(p).filter(function (k) {
+        return /audio|track|qual|caption|module|option/i.test(k);
+      });
+    } catch (e) {}
+    var apiPresence = {};
+    var apis = [
+      'getAvailableAudioTracks', 'getAudioTrack', 'setAudioTrack',
+      'getAvailableQualityLevels', 'getPlaybackQuality',
+      'setPlaybackQualityRange', 'setPlaybackQuality',
+      'loadModule', 'unloadModule', 'getOption', 'setOption',
+      'getPlayerResponse', 'getVideoData',
+    ];
+    for (var i = 0; i < apis.length; i++) {
+      apiPresence[apis[i]] = typeof p[apis[i]];
+    }
+    var v = document.querySelector('video');
+    var videoInfo = null;
+    if (v) {
+      videoInfo = {
+        readyState: v.readyState,
+        currentTime: v.currentTime,
+        duration: v.duration,
+        audioTracksLen: v.audioTracks ? v.audioTracks.length : 'n/a',
+        textTracksLen: v.textTracks ? v.textTracks.length : 'n/a',
+      };
+      if (v.audioTracks) {
+        var ats = [];
+        for (var j = 0; j < v.audioTracks.length; j++) {
+          var t = v.audioTracks[j];
+          ats.push({
+            id: t.id, kind: t.kind, label: t.label,
+            language: t.language, enabled: t.enabled,
+          });
+        }
+        videoInfo.audioTracks = ats;
+      }
+    }
+    var videoData = null;
+    try { videoData = p.getVideoData && p.getVideoData(); } catch (e) {}
+    var pr = null;
+    try { pr = p.getPlayerResponse && p.getPlayerResponse(); } catch (e) {}
+    var audioFormats = [];
+    var captionTracks = [];
+    if (pr) {
+      var sd = pr.streamingData;
+      if (sd && sd.adaptiveFormats) {
+        for (var k = 0; k < sd.adaptiveFormats.length; k++) {
+          var f = sd.adaptiveFormats[k];
+          if (f && f.mimeType && f.mimeType.indexOf('audio/') === 0) {
+            audioFormats.push({
+              itag: f.itag,
+              mime: f.mimeType.split(';')[0],
+              language: f.language || null,
+              audioTrack: f.audioTrack || null,
+              audioQuality: f.audioQuality || null,
+              isDrc: !!f.isDrc,
+            });
+          }
+        }
+      }
+      var ct = pr.captions
+        && pr.captions.playerCaptionsTracklistRenderer
+        && pr.captions.playerCaptionsTracklistRenderer.captionTracks;
+      if (Array.isArray(ct)) {
+        captionTracks = ct.map(function (c) {
+          return {
+            languageCode: c.languageCode,
+            kind: c.kind || null,
+            name: c.name && c.name.simpleText,
+          };
+        });
+      }
+    }
+    log('probe: html=', document.documentElement.className,
+        'docTitle=', document.title);
+    log('probe: keys=', keys);
+    log('probe: apiPresence=', apiPresence);
+    log('probe: videoInfo=', videoInfo);
+    log('probe: videoData=', videoData);
+    log('probe: audioFormats(n=' + audioFormats.length + ')=', audioFormats);
+    log('probe: captionTracks(n=' + captionTracks.length + ')=', captionTracks);
+    return 'ok';
+  }
+
+  // Manual escape hatch wired to the Audio root button in PlayerControlsOverlay.
+  // The on-load auto-default in captureAudioTracks() races YouTube's own track
+  // selection — sometimes our snap fires before alternates are exposed, or the
+  // dub gets reapplied from server-side metadata. This always takes a fresh
+  // read of the live tracklist (not the cache) and switches to the
+  // `audioIsDefault: true` one if present. Returns "ok" / "noop" / "missing"
+  // for diagnostics.
+  function applyDefaultAudio() {
+    var p = document.getElementById('movie_player');
+    if (!p) { log('applyDefaultAudio: no #movie_player'); return 'missing'; }
+    if (!p.setAudioTrack) {
+      log('applyDefaultAudio: no setAudioTrack API');
+      return 'missing';
+    }
+    var list = [];
+    if (p.getAvailableAudioTracks) {
+      try { list = p.getAvailableAudioTracks() || []; }
+      catch (e) { log('applyDefaultAudio: getAvailable threw', e && e.message); }
+    }
+    var source = 'api';
+    if (list.length === 0) {
+      list = tracksFromPlayerResponse();
+      source = 'playerResponse';
+    }
+    if (list.length > _audioTracksCache.length) _audioTracksCache = list;
+    var cur = null;
+    try { cur = p.getAudioTrack(); } catch (e) {}
+    log('applyDefaultAudio: source=' + source + ' tracklist (n=' + list.length + ')',
+        list.map(trackBrief), 'cur=', trackBrief(cur));
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].audioIsDefault) {
+        var t = list[i];
+        log('applyDefaultAudio: applying', trackBrief(t));
+        _audioDefaultApplied = true;
+        var threw = false;
+        try { p.setAudioTrack(t._raw || t); }
+        catch (e) { threw = true; log('applyDefaultAudio: setAudioTrack threw', e && e.message); }
+        // Same verify-or-reload as applyAudio: if the API call was a no-op,
+        // fall through to a navigation with audio_track URL param.
+        setTimeout(function () {
+          var after = null;
+          try { after = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
+          var afterId = after && (after.id || after.displayName);
+          log('applyDefaultAudio: after setAudioTrack', trackBrief(after));
+          if (threw || !afterId || afterId !== t.id) {
+            log('applyDefaultAudio: setAudioTrack did not switch — reloading with audio_track');
+            reloadWithAudioTrack(t.id);
+          }
+        }, 400);
+        return 'ok';
+      }
+    }
+    log('applyDefaultAudio: no track had audioIsDefault=true');
+    return 'noop';
   }
 
   function injectStyle() {
@@ -508,16 +627,18 @@
   }
 
   function bootstrap() {
+    var inMainFrame = (window.top === window);
+    log('bootstrap: location=', location.href,
+        'mainFrame=', inMainFrame,
+        'language=', navigator.language,
+        'languages=', navigator.languages);
     injectStyle();
     setTimeout(pickInitial, 600);
-    var attempts = 0;
-    var audioTimer = setInterval(function () {
-      preferOriginalAudio();
-      if (++attempts > 40) clearInterval(audioTimer);
-    }, 500);
+    if (inMainFrame) startAudioPoll();
     document.addEventListener('yt-navigate-finish', function () {
-      attempts = 0;
+      log('yt-navigate-finish: location=', location.href);
       setTimeout(pickInitial, 600);
+      if (inMainFrame) startAudioPoll();
     });
   }
   if (document.readyState === 'complete' || document.readyState === 'interactive') {
@@ -543,9 +664,14 @@
     seekBy: seekBy,
     holdTick: holdTick,
     longPress: longPress,
-    showOverlay: showOverlay,
-    hideOverlay: hideOverlay,
-    preferOriginalAudio: preferOriginalAudio,
     rescan: pickInitial,
+    captionsState: captionsState,
+    applyCaptions: applyCaptions,
+    qualityState: qualityState,
+    applyQuality: applyQuality,
+    audioState: audioState,
+    applyAudio: applyAudio,
+    applyDefaultAudio: applyDefaultAudio,
+    probePlayer: probePlayer,
   };
 })();

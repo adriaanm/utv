@@ -19,8 +19,21 @@ import WebKit
 final class UtvFocusHostView: UIView {
     private(set) weak var webView: WKWebView?
 
-    override var canBecomeFocused: Bool { true }
-    override var preferredFocusEnvironments: [UIFocusEnvironment] { [self] }
+    // When the native SwiftUI overlay is visible, give up focus to it so the
+    // d-pad navigates buttons instead of seeking the video. Toggled from
+    // WebPlayerView.updateUIView when controlsBridge.overlayVisible changes.
+    var overlayActive: Bool = false {
+        didSet {
+            guard oldValue != overlayActive else { return }
+            setNeedsFocusUpdate()
+            updateFocusIfNeeded()
+        }
+    }
+
+    override var canBecomeFocused: Bool { !overlayActive }
+    override var preferredFocusEnvironments: [UIFocusEnvironment] {
+        overlayActive ? [] : [self]
+    }
 
     // Left/right press tracking
     private var horizontalDirection: String?
@@ -49,6 +62,10 @@ final class UtvFocusHostView: UIView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if overlayActive {
+            super.pressesBegan(presses, with: event)
+            return
+        }
         var unhandled: Set<UIPress> = []
         for press in presses {
             switch press.type {
@@ -67,6 +84,10 @@ final class UtvFocusHostView: UIView {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if overlayActive {
+            super.pressesEnded(presses, with: event)
+            return
+        }
         var unhandled: Set<UIPress> = []
         for press in presses {
             switch press.type {
@@ -81,6 +102,10 @@ final class UtvFocusHostView: UIView {
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if overlayActive {
+            super.pressesCancelled(presses, with: event)
+            return
+        }
         var unhandled: Set<UIPress> = []
         for press in presses {
             switch press.type {

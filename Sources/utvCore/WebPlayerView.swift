@@ -19,15 +19,22 @@ struct WebPlayerView: UIViewRepresentable {
     var maximized: Bool = false
     var startAt: Double = 0
     var onPositionUpdate: ((Double, Double) -> Void)?
+    var controlsBridge: PlayerControlsBridge? = nil
 
     func makeUIView(context: Context) -> UtvFocusHostView {
+        context.coordinator.controlsBridge = controlsBridge
         let host = UtvFocusHostView()
-        host.attach(makeWebView(context: context))
+        let webView = makeWebView(context: context)
+        controlsBridge?.webView = webView
+        host.attach(webView)
         return host
     }
 
     func updateUIView(_ host: UtvFocusHostView, context: Context) {
+        context.coordinator.controlsBridge = controlsBridge
+        host.overlayActive = controlsBridge?.overlayVisible ?? false
         if let webView = host.webView {
+            controlsBridge?.webView = webView
             updateWebView(webView, context: context)
         }
     }
@@ -56,6 +63,10 @@ extension WebPlayerView {
         // Message handlers
         config.userContentController.add(context.coordinator, name: "utvPosition")
         config.userContentController.add(context.coordinator, name: "utvFullscreen")
+        #if os(tvOS)
+        config.userContentController.add(context.coordinator, name: "utvOverlay")
+        config.userContentController.add(context.coordinator, name: "utvLog")
+        #endif
 
         // Disable autoplay-next: set YouTube's preference before page loads
         if let disableAutoplay = makePageUserScript(source: """
@@ -68,6 +79,59 @@ extension WebPlayerView {
             })();
             """, injectionTime: .atDocumentStart, forMainFrameOnly: true) {
             config.userContentController.addUserScript(disableAutoplay)
+        }
+
+        // Pin client locale to en-US so YouTube doesn't auto-apply a localized
+        // dub on multilingual videos. Apple TV's system locale leaks via
+        // navigator.language and Accept-Language; YouTube uses both to pick
+        // the default audio track. Forcing en-US here keeps the original
+        // English audio as the default — manual override is still available
+        // via the Audio button on the player overlay.
+        //
+        // We also fully wipe localStorage + sessionStorage on every page load
+        // because an earlier shim called setAudioTrack() in a polling loop —
+        // YouTube remembers that selection in localStorage and replays the
+        // stuck dub on subsequent visits. Our own Swift-side state lives in
+        // SwiftData; the only localStorage keys utv writes (yt-player-autoplay
+        // and yt.autonav::advancement_mode) are re-set on every load by the
+        // disableAutoplay user script, so wiping is safe.
+        if let localeOverride = makePageUserScript(source: """
+            (function() {
+                function post(line) {
+                    try {
+                        var h = window.webkit && window.webkit.messageHandlers
+                                && window.webkit.messageHandlers.utvLog;
+                        if (h) h.postMessage(line);
+                    } catch(e) {}
+                }
+                try {
+                    Object.defineProperty(navigator, 'language', {
+                        get: () => 'en-US', configurable: true
+                    });
+                    Object.defineProperty(navigator, 'languages', {
+                        get: () => ['en-US', 'en'], configurable: true
+                    });
+                } catch(e) {}
+                // Pre-wipe dump: confirm what was sticky from earlier sessions
+                // (especially audio track prefs that cause the stuck-dub bug).
+                try {
+                    var dump = [];
+                    for (var i = 0; i < localStorage.length; i++) {
+                        var k = localStorage.key(i);
+                        var v = localStorage.getItem(k);
+                        if (v && v.length > 200) v = v.slice(0, 200) + '\\u2026';
+                        dump.push([k, v]);
+                    }
+                    post('storage[' + location.host + ']: localStorage(n=' + localStorage.length + ')=' + JSON.stringify(dump));
+                } catch(e) {}
+                try {
+                    post('storage[' + location.host + ']: cookie=' + document.cookie);
+                } catch(e) {}
+                try { localStorage.clear(); } catch(e) {}
+                try { sessionStorage.clear(); } catch(e) {}
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false) {
+            config.userContentController.addUserScript(localeOverride)
         }
 
         #if os(tvOS)
@@ -141,16 +205,56 @@ extension WebPlayerView {
         var maximized = false
         var startAt: Double = 0
         var onPositionUpdate: ((Double, Double) -> Void)?
+        #if os(tvOS)
+        weak var controlsBridge: PlayerControlsBridge?
+        #endif
 
         func load(videoID: String) {
             currentVideoID = videoID
             guard let webView = webView else { return }
-            var urlString = "https://www.youtube.com/watch?v=\(videoID)"
+            // hl=en pins the UI language and biases YouTube toward the
+            // original-English audio track on multilingual videos. Combined
+            // with the navigator.language override, this keeps the dubbed
+            // track from being auto-selected on tvOS.
+            var urlString = "https://www.youtube.com/watch?v=\(videoID)&hl=en&persist_hl=1"
             if startAt > 0 {
                 urlString += "&t=\(Int(startAt))s"
             }
             let url = URL(string: urlString)!
-            webView.load(URLRequest(url: url))
+            // Force HTTP Accept-Language to en-US. tvOS otherwise sends the
+            // system locale, and YouTube uses that to pick a server-side
+            // auto-dubbed audio mix as the canonical track for the video —
+            // which the player API can't switch away from because
+            // isMultiChannelAudio: false (there's literally only one track,
+            // and it's the dub).
+            var request = URLRequest(url: url)
+            request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+            // Force PREF cookie to hl=en&gl=US before the request goes out.
+            // YouTube derives PREF from the client IP on first contact and
+            // includes a `tz=` (timezone) field that biases its auto-dub
+            // selection toward the local language — this is the real source
+            // of the stuck-dub bug, not the player API or localStorage. We
+            // replace PREF with neutral US/English values; SOCS (GDPR
+            // consent) is left untouched because the Mac→TV sync depends on
+            // it.
+            let pref = HTTPCookie(properties: [
+                .domain: ".youtube.com",
+                .path: "/",
+                .name: "PREF",
+                .value: "hl=en&gl=US",
+                .secure: "TRUE",
+                .expires: Date(timeIntervalSinceNow: 365 * 24 * 3600),
+            ])
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            if let pref {
+                store.setCookie(pref) { [weak webView] in
+                    print("[WebPlayer] load \(urlString) Accept-Language=en-US PREF=hl=en&gl=US")
+                    webView?.load(request)
+                }
+            } else {
+                print("[WebPlayer] load \(urlString) Accept-Language=en-US (PREF cookie build failed)")
+                webView.load(request)
+            }
         }
 
         func pause() {
@@ -169,6 +273,19 @@ extension WebPlayerView {
                 #endif
                 return
             }
+
+            #if os(tvOS)
+            if message.name == "utvOverlay" {
+                Task { @MainActor in
+                    self.controlsBridge?.overlayVisible = true
+                }
+                return
+            }
+            if message.name == "utvLog" {
+                print("[utv-js] \(message.body)")
+                return
+            }
+            #endif
 
             guard message.name == "utvPosition",
                   let body = message.body as? [String: Double],

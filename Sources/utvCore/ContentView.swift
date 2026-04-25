@@ -1139,21 +1139,32 @@ private struct FullScreenPlayer: View {
     // Test-video link passes nil and stays read-only.
     let video: Video?
 
+    @StateObject private var controlsBridge = PlayerControlsBridge()
+
     var body: some View {
-        WebPlayerView(
-            videoID: videoID,
-            maximized: true,
-            startAt: startAt,
-            onPositionUpdate: video.map { v in
-                { position, duration in
-                    v.lastPosition = position
-                    v.duration = duration
-                    v.watchPercentage = min(Int(position / duration * 100), 100)
-                    v.watchedAt = .now
-                }
+        ZStack {
+            WebPlayerView(
+                videoID: videoID,
+                maximized: true,
+                startAt: startAt,
+                onPositionUpdate: video.map { v in
+                    { position, duration in
+                        v.lastPosition = position
+                        v.duration = duration
+                        v.watchPercentage = min(Int(position / duration * 100), 100)
+                        v.watchedAt = .now
+                    }
+                },
+                controlsBridge: controlsBridge
+            )
+            .ignoresSafeArea()
+
+            if controlsBridge.overlayVisible {
+                PlayerControlsOverlay(bridge: controlsBridge)
+                    .transition(.opacity)
             }
-        )
-        .ignoresSafeArea()
+        }
+        .animation(.easeOut(duration: 0.15), value: controlsBridge.overlayVisible)
         .toolbar(.hidden, for: .navigationBar)
     }
 }
