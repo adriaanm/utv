@@ -1,6 +1,14 @@
 # tvOS d-pad Navigation Inside the WKWebView
 
-Status: **pending.** Pick up after the first hardware sideload confirms (a) Mac → TV consent-cookie sync delivers the SOCS cookie, (b) the YouTube watch page loads, and (c) playback starts on the device. Until those are green, this work has no surface to test against.
+Status: **phase 1 landed.** Host-side bridge (`UtvFocusHostView`) translates Siri Remote arrow / select / play-pause presses into JS calls against `window._utvFocus`, and the shim itself (`Resources/focus-shim.js`) is in place. Browsing — channel list, video list, filters — runs as native SwiftUI on a `NavigationStack`, so the shim is only required for the YouTube watch page itself.
+
+### What works on the watch page now
+
+- **Default focus is the `<video>` element.** Left/right seek (`±10s` on tap, `±5s` per 150ms while held), up/down poke the chrome row visible and hand off to nearest-neighbor focus.
+- **Tap vs hold for left/right.** Host defers the action until release: <350ms → `move(dir)` (seek 10s on video, navigate otherwise); ≥350ms → repeating `holdTick(dir)` (scrub on video, repeat-nav otherwise). Implemented as a pair of timers in `UtvFocusHostView`.
+- **Tap vs long-press for select.** Tap → `activate()` (play/pause toggle if focused on the video; otherwise click the focused element). ≥650ms hold → `longPress()` which calls `openSettings()` (clicks `.ytp-settings-button` after poking chrome visible) when on the video, or just activates otherwise.
+- **Original audio track.** `preferOriginalAudio()` polls `#movie_player.getAvailableAudioTracks()` for ~20s after each `yt-navigate-finish`; when YouTube offers multiple tracks, switches to the one with `audioIsDefault: true`, falling back to a `displayName` containing "original". Avoids the auto-applied dub on multilingual videos.
+- **Chrome keepalive.** YouTube only paints `.ytp-chrome-bottom` on mouse activity. The shim synthesizes a `mousemove` on `#movie_player` whenever focus moves off the video, and re-pokes every 2s while a chrome button stays focused, so the bottom row doesn't fade out.
 
 ## Why
 
@@ -8,9 +16,8 @@ The Siri Remote talks to the tvOS focus engine, which only walks SwiftUI / UIKit
 
 - The user can't click YouTube's GDPR consent banner. (Currently sidestepped by syncing the SOCS cookie from the Mac — see [docs/sync-design.md](sync-design.md) — but that's a one-time bypass for *one* unclickable element.)
 - The user can't pick a quality, toggle captions, scrub the timeline, click "Watch on YouTube", or interact with anything else inside the page.
-- The eventual focus-driven channel/video browser, if built as HTML inside the same WebView (currently the plan), is unusable without this bridge.
 
-So d-pad → DOM is the prerequisite for the WKWebView strategy to be a complete UI, not just a video sink.
+Channel and video browsing was originally planned as HTML inside the same WebView, which would have made d-pad-in-DOM a prerequisite for any UI. Browsing is now native SwiftUI (see `ContentView.swift`'s tvOS branch); the shim's scope is narrower — get the watch page itself usable.
 
 ## Approach
 
@@ -26,9 +33,10 @@ The standard pattern (as used by [tvosbrowser](https://github.com/jvanakker/tvos
 - **Form fields.** When focus lands on an `<input>`, what does pressing select do? Pop a SwiftUI text-entry sheet? Forward to a UIKit `TVTextInputController`? YouTube's search box is the obvious test surface.
 - **Iframes.** YouTube uses `<iframe>` for embedded content (and shadow DOM throughout). Cross-origin iframes are not reachable from the parent's user script — we'd need to inject the focus shim into every frame via `WKUserScript` with `forMainFrameOnly: false`. Even then, shadow DOM walks need explicit `node.shadowRoot` traversal.
 - **Scroll containers.** Long lists scroll, but we never want the d-pad to scroll past a focusable element. Focus first, scroll the focused element into view second; only fall back to scroll-only when there's no next focusable in that direction.
-- **Player chrome.** YouTube's player has its own keyboard handler (`k` for play/pause, `f` for fullscreen, arrows for seek). The bridge needs to map Siri Remote → those keys when focus is on the video element, instead of trying to walk DOM siblings.
+- **Player chrome.** ~~YouTube's player has its own keyboard handler (`k` for play/pause, `f` for fullscreen, arrows for seek). The bridge needs to map Siri Remote → those keys when focus is on the video element, instead of trying to walk DOM siblings.~~ Resolved: when focus is on the `<video>` we bypass the keyboard shim and drive `<video>.currentTime` / `<video>.{play,pause}` directly. Long-press select clicks `.ytp-settings-button` for quality / speed / audio submenus.
 - **Back button (`menu`).** YouTube's SPA pushes history. Should `menu` go back inside the SPA, or exit the WebView? Probably: SPA-back if `history.length > 1`, otherwise exit. Bridge to SwiftUI via a script-message handler.
-- **Video controls overlay.** `.ytp-chrome-bottom` only appears on mouse move. The shim has to either emit synthetic mouse-move events on remote activity, or use the YouTube player API (`document.getElementById('movie_player').showControls()`).
+- **Video controls overlay.** ~~`.ytp-chrome-bottom` only appears on mouse move. The shim has to either emit synthetic mouse-move events on remote activity, or use the YouTube player API (`document.getElementById('movie_player').showControls()`).~~ Resolved: shim synthesizes a `mousemove` on `#movie_player` whenever focus moves off the video, with a 2s keepalive while a chrome button stays focused.
+- **Multilingual audio.** YouTube auto-applies the dubbed track for the user's UI locale on multilingual videos (e.g. an English video served with a French dub). The shim polls `getAvailableAudioTracks()` after each navigation and switches to the track marked `audioIsDefault: true`, falling back to a `displayName` containing "original".
 
 ### Alternatives considered
 
