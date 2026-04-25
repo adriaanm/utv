@@ -1,6 +1,12 @@
 import SwiftUI
 import SwiftData
 
+enum VideoFilter: String, CaseIterable {
+    case unwatched = "Unwatched"
+    case started = "Started"
+    case watched = "Watched"
+}
+
 #if os(macOS)
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
@@ -451,12 +457,6 @@ struct VideoRow: View {
 
 // MARK: - Home View
 
-enum VideoFilter: String, CaseIterable {
-    case unwatched = "Unwatched"
-    case started = "Started"
-    case watched = "Watched"
-}
-
 struct HomeView: View {
     // TODO: fetches all videos into memory, then filters by watch status in Swift.
     // With dynamic predicate support in @StoredQuery, push the watch-status filter
@@ -661,14 +661,17 @@ func formatTime(_ seconds: Double) -> String {
     return String(format: "%d:%02d", m, sec)
 }
 #else
-// tvOS: placeholder for first hardware-validation sideload. Loads a single hardcoded
-// watch URL so we can verify the WKWebView ad-block pipeline survives on the device.
-// Full focus-driven channel/video browser comes after that smoke test passes.
+// tvOS: NavigationStack-driven UI. HomeView (channel list) is the root, deeper
+// views push onto the stack so the Siri Remote menu button pops naturally.
 //
-// The Siri Remote can't navigate inside the WKWebView (no DOM focus engine bridge),
-// so we cannot click YouTube's GDPR consent banner from this device. The cookie has
-// to arrive via Mac → TV sync (see docs/sync-design.md). This view gates WebPlayerView
-// behind that sync, falling back to an actionable error if no Mac is reachable.
+// The Siri Remote can't navigate inside the WKWebView's DOM on its own (the
+// tvOS focus engine doesn't walk DOM elements). UtvFocusHostView translates
+// d-pad presses into JS focus moves; menu / touchpad presses bubble out to
+// UIKit / NavigationStack so back-navigation Just Works.
+//
+// Channels and videos come from SwiftData, populated by Mac → TV sync (see
+// docs/sync-design.md). The cookie also arrives that way — without it the
+// WebPlayerView would hit YouTube's unclickable GDPR banner.
 struct ContentView: View {
     private enum Phase {
         case preparing
@@ -683,13 +686,7 @@ struct ContentView: View {
             case .preparing:
                 preparingView
             case .ready:
-                WebPlayerView(
-                    videoID: "dQw4w9WgXcQ",
-                    maximized: true,
-                    startAt: 0,
-                    onPositionUpdate: nil
-                )
-                .ignoresSafeArea()
+                NavigationStack { HomeView() }
             case .noConsent:
                 noConsentView
             }
@@ -728,15 +725,362 @@ struct ContentView: View {
     private func prepare() async {
         let consent = ConsentManager.shared
         if consent.socsCookieValue != nil {
-            // Cached from a prior session — re-inject into the WKWebView cookie store
-            // before mounting WebPlayerView so YouTube serves the page directly.
+            // Cookie cached — proceed to the UI immediately, but kick off a
+            // background pull so subscriptions / watch state catch up to the
+            // Mac without making the user wait.
             await consent.ensureConsent()
             phase = .ready
+            Task.detached { _ = await SyncCoordinator.shared.runTVStartupPull() }
             return
         }
         phase = .preparing
         _ = await SyncCoordinator.shared.runTVStartupPull()
         phase = consent.socsCookieValue != nil ? .ready : .noConsent
+    }
+}
+
+// MARK: - Home
+//
+// Two flows live side by side here. The horizontal channel rail at the top
+// drives the channel-first flow (pick channel → see its videos → play). The
+// filter picker + video list below it drive the filter-first flow (Unwatched
+// across all channels → play). Long-press on any tile / row opens a context
+// menu with bulk actions. Closure-based NavigationLink throughout — value-
+// based + .navigationDestination(for: PersistentModel) didn't reliably push
+// through .buttonStyle(.card) on tvOS.
+
+private struct HomeView: View {
+    @StoredQuery(sort: \Channel.displayName) private var channels: [Channel]
+    @StoredQuery(sort: \Video.publishedAt, order: .reverse) private var allVideos: [Video]
+
+    @State private var filter: VideoFilter = .unwatched
+
+    private var filteredVideos: [Video] {
+        switch filter {
+        case .unwatched:
+            allVideos.filter { $0.watchPercentage == 0 }
+        case .started:
+            allVideos.filter { $0.watchPercentage > 0 && $0.watchPercentage < 90 }
+        case .watched:
+            allVideos.filter { $0.watchPercentage >= 90 }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 48) {
+                Text("utv")
+                    .font(.system(size: 80, weight: .heavy))
+
+                channelRail
+
+                filterSection
+
+                Divider().padding(.vertical, 8)
+
+                NavigationLink {
+                    FullScreenPlayer(videoID: "dQw4w9WgXcQ", startAt: 0, video: nil)
+                } label: {
+                    Label("Play test video (Rick Astley)", systemImage: "play.rectangle.fill")
+                        .font(.title3)
+                        .padding()
+                }
+                .buttonStyle(.card)
+            }
+            .padding(80)
+        }
+    }
+
+    @ViewBuilder
+    private var channelRail: some View {
+        if channels.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("No channels yet").font(.title2)
+                Text("Add channels on the Mac, then sync. They'll show up here.")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Channels").font(.title2)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 24) {
+                        ForEach(channels) { channel in
+                            NavigationLink {
+                                ChannelVideosView(channel: channel)
+                            } label: {
+                                ChannelTile(channel: channel)
+                            }
+                            .buttonStyle(.card)
+                            .contextMenu { ChannelMenu(channel: channel) }
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var filterSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Picker("Filter", selection: $filter) {
+                ForEach(VideoFilter.allCases, id: \.self) { f in
+                    Text(f.rawValue).tag(f)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 720)
+
+            if filteredVideos.isEmpty {
+                emptyVideosView
+            } else {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    ForEach(filteredVideos) { video in
+                        NavigationLink {
+                            FullScreenPlayer(videoID: video.videoID, startAt: video.lastPosition, video: video)
+                        } label: {
+                            VideoRowTV(video: video, showChannel: true)
+                        }
+                        .buttonStyle(.card)
+                        .contextMenu { VideoMenu(video: video, allVideos: allVideos) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyVideosView: some View {
+        let (title, sub): (String, String) = {
+            switch filter {
+            case .unwatched: ("No unwatched videos", "Refresh on the Mac, then sync.")
+            case .started: ("No videos in progress", "Videos you start watching show up here.")
+            case .watched: ("No watched videos", "Videos you finish show up here.")
+            }
+        }()
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.title3)
+            Text(sub).font(.body).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 24)
+    }
+}
+
+// MARK: - Context menus
+
+private struct ChannelMenu: View {
+    @Environment(\.modelContext) private var modelContext
+    let channel: Channel
+
+    var body: some View {
+        Button {
+            for v in channel.videos where v.watchPercentage < 100 {
+                v.watchPercentage = 100
+                v.watchedAt = .now
+            }
+        } label: {
+            Label("Mark All as Watched", systemImage: "checkmark.circle")
+        }
+
+        Button(role: .destructive) {
+            modelContext.delete(channel)
+        } label: {
+            Label("Remove Channel", systemImage: "trash")
+        }
+    }
+}
+
+private struct VideoMenu: View {
+    let video: Video
+    let allVideos: [Video]
+
+    var body: some View {
+        if video.lastPosition > 0 && video.watchPercentage < 90 {
+            // The NavigationLink wrapping the row already resumes from
+            // lastPosition; this is a self-documenting affordance, not a
+            // separate code path.
+            Text("Resumes at \(formatTimeTV(video.lastPosition))")
+        }
+        Button {
+            video.watchPercentage = 100
+            video.watchedAt = .now
+            video.lastPosition = 0
+        } label: {
+            Label("Mark as Watched", systemImage: "checkmark.circle")
+        }
+
+        Button {
+            for v in allVideos where v.publishedAt <= video.publishedAt && v.watchPercentage < 100 {
+                v.watchPercentage = 100
+                v.watchedAt = .now
+            }
+        } label: {
+            Label("Mark Older as Watched", systemImage: "checkmark.circle.badge.questionmark")
+        }
+
+        if video.watchPercentage > 0 {
+            Button {
+                video.watchPercentage = 0
+                video.watchedAt = nil
+                video.lastPosition = 0
+            } label: {
+                Label("Mark as Unwatched", systemImage: "arrow.uturn.backward.circle")
+            }
+        }
+    }
+}
+
+// MARK: - Tiles & rows
+
+private struct ChannelTile: View {
+    let channel: Channel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(channel.displayName)
+                .font(.title3)
+                .lineLimit(1)
+            HStack {
+                Text(channel.handle)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if channel.unwatchedCount > 0 {
+                    Text("\(channel.unwatchedCount) new")
+                        .font(.caption)
+                        .padding(.horizontal, 8).padding(.vertical, 2)
+                        .background(.tint, in: Capsule())
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 420, alignment: .leading)
+    }
+}
+
+// MARK: - Channel videos
+
+private struct ChannelVideosView: View {
+    let channel: Channel
+
+    private var videos: [Video] {
+        channel.videos.sorted { $0.publishedAt > $1.publishedAt }
+    }
+
+    var body: some View {
+        ScrollView {
+            if videos.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("No videos for \(channel.displayName)")
+                        .font(.title2)
+                    Text("Refresh on the Mac, then sync.")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(64)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    ForEach(videos) { video in
+                        NavigationLink {
+                            FullScreenPlayer(videoID: video.videoID, startAt: video.lastPosition, video: video)
+                        } label: {
+                            VideoRowTV(video: video, showChannel: false)
+                        }
+                        .buttonStyle(.card)
+                        .contextMenu { VideoMenu(video: video, allVideos: videos) }
+                    }
+                }
+                .padding(64)
+            }
+        }
+        .navigationTitle(channel.displayName)
+    }
+}
+
+private struct VideoRowTV: View {
+    let video: Video
+    var showChannel: Bool = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 24) {
+            if let thumbURL = video.thumbnailURL.flatMap(URL.init(string:)) {
+                AsyncImage(url: thumbURL) { image in
+                    image.resizable().aspectRatio(contentMode: .fill)
+                } placeholder: {
+                    Color.gray.opacity(0.2)
+                }
+                .frame(width: 320, height: 180)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(video.title)
+                    .font(.title3)
+                    .lineLimit(2)
+                HStack(spacing: 16) {
+                    if showChannel, let handle = video.channel?.handle {
+                        Text(handle).foregroundStyle(.tint)
+                    }
+                    Text(video.publishedAt, style: .relative)
+                    if video.duration > 0 {
+                        if video.lastPosition > 0 && video.watchPercentage < 90 {
+                            Text("\(formatTimeTV(video.lastPosition)) / \(formatTimeTV(video.duration))")
+                        } else {
+                            Text(formatTimeTV(video.duration))
+                        }
+                    }
+                    if video.watchPercentage >= 90 {
+                        Label("Watched", systemImage: "checkmark.circle.fill")
+                    } else if video.watchPercentage > 0 {
+                        Label("\(video.watchPercentage)%", systemImage: "play.circle")
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private func formatTimeTV(_ seconds: Double) -> String {
+    let s = Int(seconds)
+    let h = s / 3600
+    let m = (s % 3600) / 60
+    let sec = s % 60
+    return h > 0
+        ? String(format: "%d:%02d:%02d", h, m, sec)
+        : String(format: "%d:%02d", m, sec)
+}
+
+// MARK: - Player
+
+private struct FullScreenPlayer: View {
+    let videoID: String
+    let startAt: Double
+    // When non-nil, JS position reports persist back to SwiftData like macOS.
+    // Test-video link passes nil and stays read-only.
+    let video: Video?
+
+    var body: some View {
+        WebPlayerView(
+            videoID: videoID,
+            maximized: true,
+            startAt: startAt,
+            onPositionUpdate: video.map { v in
+                { position, duration in
+                    v.lastPosition = position
+                    v.duration = duration
+                    v.watchPercentage = min(Int(position / duration * 100), 100)
+                    v.watchedAt = .now
+                }
+            }
+        )
+        .ignoresSafeArea()
+        .toolbar(.hidden, for: .navigationBar)
     }
 }
 #endif
