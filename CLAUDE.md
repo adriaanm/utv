@@ -35,6 +35,7 @@ Use `just diff-filters` to see what changed upstream in uAssets. Use `just adblo
 - [docs/sync-design.md](docs/sync-design.md) — Mac ↔ Apple TV sync (MultipeerConnectivity; channels + watch progress + SOCS cookie)
 - [docs/tvos-port.md](docs/tvos-port.md) — tvOS port: vendored WebKit headers, dyld bridge, deploy/iterate recipes
 - [docs/tvos-dpad-navigation.md](docs/tvos-dpad-navigation.md) — Planning doc for Siri Remote → DOM focus shim (next big tvOS task)
+- [docs/tvos-yt-api-probe.md](docs/tvos-yt-api-probe.md) — Lab notebook for reverse-engineering the YouTube player JS API on tvOS (CC / quality / audio surface)
 
 ## Repo structure
 

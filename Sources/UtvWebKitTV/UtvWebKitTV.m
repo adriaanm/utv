@@ -1,5 +1,6 @@
 #import "UtvWebKitTV.h"
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #if TARGET_OS_TV
 #import <dlfcn.h>
@@ -161,15 +162,33 @@ void UtvWebKitCompileContentRuleList(WKUserContentController *controller,
 void UtvWebKitEnableYouTubeMediaPrefs(WKWebViewConfiguration *configuration) {
 #if TARGET_OS_TV
     WKPreferences *prefs = configuration.preferences;
-    if ([prefs respondsToSelector:@selector(_setMediaSourceEnabled:)]) {
-        [prefs _setMediaSourceEnabled:YES];
+    BOOL hasMSE     = [prefs respondsToSelector:@selector(_setMediaSourceEnabled:)];
+    BOOL hasMMS     = [prefs respondsToSelector:@selector(_setManagedMediaSourceEnabled:)];
+    BOOL hasMedCap  = [prefs respondsToSelector:@selector(_setMediaCapabilityGrantsEnabled:)];
+    if (hasMSE)    [prefs _setMediaSourceEnabled:YES];
+    if (hasMMS)    [prefs _setManagedMediaSourceEnabled:YES];
+    if (hasMedCap) [prefs _setMediaCapabilityGrantsEnabled:YES];
+
+    // Sweep the whole WKPreferences instance for any other private setter
+    // whose name contains "Media" or "MSE" — there may be additional gates
+    // we need to flip beyond the three documented above. We only enumerate;
+    // we don't poke unknown setters here.
+    NSMutableArray *allMediaSetters = [NSMutableArray array];
+    unsigned int methodCount = 0;
+    Method *methods = class_copyMethodList([prefs class], &methodCount);
+    for (unsigned int i = 0; i < methodCount; i++) {
+        SEL sel = method_getName(methods[i]);
+        NSString *name = NSStringFromSelector(sel);
+        if (([name containsString:@"Media"] || [name containsString:@"Source"]) &&
+            [name hasPrefix:@"_set"]) {
+            [allMediaSetters addObject:name];
+        }
     }
-    if ([prefs respondsToSelector:@selector(_setManagedMediaSourceEnabled:)]) {
-        [prefs _setManagedMediaSourceEnabled:YES];
-    }
-    if ([prefs respondsToSelector:@selector(_setMediaCapabilityGrantsEnabled:)]) {
-        [prefs _setMediaCapabilityGrantsEnabled:YES];
-    }
+    free(methods);
+    NSLog(@"[UtvBridge] WKPreferences media prefs: MSE=%d MMS=%d MedCap=%d enabled",
+          hasMSE, hasMMS, hasMedCap);
+    NSLog(@"[UtvBridge] WKPreferences private media-related setters: %@",
+          [allMediaSetters componentsJoinedByString:@", "]);
 #else
     (void)configuration;
 #endif

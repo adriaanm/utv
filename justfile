@@ -96,8 +96,11 @@ kill-tv:
     #!/usr/bin/env bash
     set -euo pipefail
     : "${TV_DEVICE_ID:?TV_DEVICE_ID not set — see .envrc}"
+    # `device info processes` lists installed bundles by their on-device path
+    # (e.g. /private/var/containers/Bundle/Application/<UUID>/utv.app/utv) —
+    # not by bundle id. Match the .app path so the kill actually fires.
     pid=$(xcrun devicectl device info processes --device "$TV_DEVICE_ID" \
-        | awk '/com\.utv\.tv/ {print $1; exit}')
+        | awk '/utv\.app\/utv/ {print $1; exit}')
     if [ -n "${pid:-}" ]; then
         xcrun devicectl device process signal --device "$TV_DEVICE_ID" --signal SIGKILL --pid "$pid"
         echo "Killed utv (pid $pid)"
@@ -119,6 +122,59 @@ logs-tv:
 
 # Full iteration loop: deploy fresh build, then launch with console output.
 iterate-tv: deploy-tv launch-tv-console
+
+# Capture a probe session: deploy + launch with console, tee to .build/tv-console.log.
+# Stop with Ctrl-C; then `just probe-grep` to extract just the YTProbe payloads
+# and rejoin them. See docs/tvos-yt-api-probe.md.
+probe-tv: deploy-tv
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${TV_DEVICE_ID:?TV_DEVICE_ID not set — see .envrc}"
+    mkdir -p .build
+    out=.build/tv-console.log
+    echo "Streaming console to $out — Ctrl-C to stop, then run 'just probe-grep'."
+    xcrun devicectl device process launch \
+        --device "$TV_DEVICE_ID" \
+        --console \
+        com.utv.tv 2>&1 | tee "$out"
+
+# Extract YTProbe payloads from the most recent probe-tv session and rejoin
+# the chunked JSON blobs. Output: .build/probes/probe.<id>.json per snapshot,
+# plus a pretty-printed *.pretty.json next to each if jq is available.
+probe-grep:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    log=.build/tv-console.log
+    if [ ! -f "$log" ]; then
+        echo "$log not found — run 'just probe-tv' first." >&2
+        exit 1
+    fi
+    out=.build/probes
+    rm -rf "$out" && mkdir -p "$out"
+    # Lines look like:  ... [YTProbe NNNN MM/TT] <chunk>
+    OUT_DIR="$out" perl -ne '
+        s/\r?\n?$//;       # devicectl --console writes \r\n; strip both before capture
+        if (/\[YTProbe (\d{4}) (\d+)\/(\d+)\] (.*)$/) {
+            $buf{$1}->[$2 - 1] = $4;
+        }
+        END {
+            my $dir = $ENV{OUT_DIR};
+            for my $id (sort keys %buf) {
+                open my $fh, ">", "$dir/probe.$id.json" or die $!;
+                print $fh join("", grep { defined } @{$buf{$id}});
+                close $fh;
+            }
+        }
+    ' "$log"
+    if command -v jq >/dev/null 2>&1; then
+        for f in "$out"/probe.*.json; do
+            [ -f "$f" ] || continue
+            jq . "$f" > "${f%.json}.pretty.json" 2>/dev/null || true
+        done
+    fi
+    count=$(ls -1 "$out"/probe.[0-9]*.json 2>/dev/null | grep -v '\.pretty\.json$' | wc -l | tr -d ' ')
+    echo "Reassembled $count probe payload(s) into $out/"
+    ls -lh "$out" 2>/dev/null || true
 
 # Build and assemble + launch .app bundle
 run: build

@@ -56,6 +56,12 @@ extension WebPlayerView {
         // Message handlers
         config.userContentController.add(context.coordinator, name: "utvPosition")
         config.userContentController.add(context.coordinator, name: "utvFullscreen")
+        #if os(tvOS)
+        // tvOS-only: the YT player API probe (Resources/yt-probe.js). See
+        // docs/tvos-yt-api-probe.md — payloads land here and are NSLogged
+        // chunked so they show up in `just iterate-tv` console output.
+        config.userContentController.add(context.coordinator, name: "utvProbe")
+        #endif
 
         // Disable autoplay-next: set YouTube's preference before page loads
         if let disableAutoplay = makePageUserScript(source: """
@@ -80,6 +86,16 @@ extension WebPlayerView {
             config.userContentController.addUserScript(shim)
         } else {
             NSLog("[WebPlayer] focus-shim.js not found in bundle — d-pad navigation disabled")
+        }
+        // YT player API probe — see docs/tvos-yt-api-probe.md. Document end
+        // so #movie_player + ytInitialPlayerResponse exist by the time it
+        // installs the navigate-finish hook.
+        if let probeURL = Bundle.module.url(forResource: "yt-probe", withExtension: "js"),
+           let probeSource = try? String(contentsOf: probeURL, encoding: .utf8),
+           let probe = makePageUserScript(source: probeSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true) {
+            config.userContentController.addUserScript(probe)
+        } else {
+            NSLog("[WebPlayer] yt-probe.js not found in bundle — YT API probe disabled")
         }
         #endif
 
@@ -170,6 +186,13 @@ extension WebPlayerView {
                 return
             }
 
+            #if os(tvOS)
+            if message.name == "utvProbe" {
+                if let json = message.body as? String { logProbe(json) }
+                return
+            }
+            #endif
+
             guard message.name == "utvPosition",
                   let body = message.body as? [String: Double],
                   let pos = body["currentTime"],
@@ -177,6 +200,25 @@ extension WebPlayerView {
                   dur > 0 else { return }
             onPositionUpdate?(pos, dur)
         }
+
+        #if os(tvOS)
+        // NSLog has a per-line limit; chunk long probe payloads so nothing is
+        // truncated by the syslog daemon. Also stamp a sequence id so the
+        // reader can re-stitch them in order. See docs/tvos-yt-api-probe.md.
+        private func logProbe(_ json: String) {
+            let chunkSize = 800
+            let id = Int.random(in: 1000...9999)
+            var i = json.startIndex
+            var n = 0
+            let total = (json.count + chunkSize - 1) / chunkSize
+            while i < json.endIndex {
+                let next = json.index(i, offsetBy: chunkSize, limitedBy: json.endIndex) ?? json.endIndex
+                NSLog("[YTProbe %04d %02d/%02d] %@", id, n + 1, total, String(json[i..<next]))
+                i = next
+                n += 1
+            }
+        }
+        #endif
 
         // MARK: - WKNavigationDelegate
 
