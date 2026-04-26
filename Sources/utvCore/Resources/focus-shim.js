@@ -8,10 +8,12 @@
 //
 // Watch-page model: the <video> is the default focus, alone on screen —
 // YouTube's chrome is hidden by maximize CSS in WebPlayerView.swift.
-// Pressing down or long-pressing select summons a minimal bar (CC /
-// Audio); pressing up hides it. CC tap toggles captions; Audio tap opens
-// a track picker. Both buttons hide gracefully when their underlying
-// data isn't available (no captions, single audio).
+// Left/right tap = seek ±10s; left/right hold = scrub ±5s every 150ms.
+// Pressing down or long-pressing select summons our overlay bar (CC /
+// Audio / Quality); pressing up hides it. Audio and Quality buttons are
+// always visible; their pickers degrade ("Single track", "Now playing:
+// 1080p") when YT exposes nothing pickable. CC hides when the video has
+// no caption tracks.
 //
 // API choices and which-method-when are documented in
 // docs/tvos-yt-api-probe.md (the lab notebook). When YouTube's SPA
@@ -116,12 +118,14 @@
     if (best) setFocus(best);
   }
 
-  // ===== Custom overlay (CC / Audio) =====
+  // ===== Custom overlay (CC / Audio / Quality) =====
   //
-  // Quality is intentionally absent: tvOS WKWebView plays YouTube via
-  // native AVPlayer-backed HLS, so getAvailableQualityLevels() only ever
-  // returns ["medium","auto"] and there's nothing meaningful to switch
-  // among. See 2026-04-26 / 42-7exf6HrM finding in the probe doc.
+  // Quality is shown as a passive label/picker rather than a switcher:
+  // tvOS WKWebView plays YouTube via native AVPlayer-backed HLS, so
+  // getAvailableQualityLevels() returns the YT-side ladder
+  // (["medium","auto"]) while getPlaybackQualityLabel() reports the
+  // actual rendition (e.g. "1080p"). The button confirms what we're
+  // getting; clicking opens a picker for whatever YT exposes.
 
   function buildOverlay() {
     if (document.getElementById('utv-overlay')) return;
@@ -158,12 +162,15 @@
 
     var bCc = mkBtn('utv-btn-cc', 'CC');
     var bAudio = mkBtn('utv-btn-audio', 'Audio');
+    var bQuality = mkBtn('utv-btn-quality', 'Quality');
 
-    bCc.addEventListener('click',    function () { toggleCaptions(); refreshOverlay(); resetHideTimer(); });
-    bAudio.addEventListener('click', function () { showAudioPicker(); });
+    bCc.addEventListener('click',      function () { toggleCaptions(); refreshOverlay(); resetHideTimer(); });
+    bAudio.addEventListener('click',   function () { showAudioPicker(); });
+    bQuality.addEventListener('click', function () { showQualityPicker(); });
 
     bar.appendChild(bCc);
     bar.appendChild(bAudio);
+    bar.appendChild(bQuality);
     document.body.appendChild(bar);
   }
 
@@ -217,18 +224,57 @@
 
     var aBtn = document.getElementById('utv-btn-audio');
     if (aBtn) {
-      var tracks = [];
-      try { tracks = (p.getAvailableAudioTracks && p.getAvailableAudioTracks()) || []; } catch (e) {}
-      if (!tracks || tracks.length < 2) {
-        aBtn.style.display = 'none';
-      } else {
-        aBtn.style.display = '';
-        var atrack = null;
-        try { atrack = p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
-        var label = (atrack && (atrack.displayName || atrack.name)) || 'Audio';
-        aBtn.textContent = label;
-      }
+      // Always visible per user request — the picker shows whatever we
+      // can find across both the YT player API and the HTML5
+      // <video>.audioTracks surface, or "Single track" if neither
+      // populates. The label reflects the active track when known.
+      aBtn.style.display = '';
+      var current = currentAudioLabel();
+      aBtn.textContent = current || 'Audio';
     }
+
+    var qBtn = document.getElementById('utv-btn-quality');
+    if (qBtn) {
+      qBtn.style.display = '';
+      qBtn.textContent = currentQualityLabel() || 'Quality';
+    }
+  }
+
+  function currentAudioLabel() {
+    var p = document.getElementById('movie_player');
+    try {
+      if (p && p.getAudioTrack) {
+        var t = p.getAudioTrack();
+        if (t && (t.displayName || t.name)) return t.displayName || t.name;
+      }
+    } catch (e) {}
+    try {
+      var v = document.querySelector('video');
+      if (v && v.audioTracks) {
+        for (var i = 0; i < v.audioTracks.length; i++) {
+          if (v.audioTracks[i].enabled) {
+            var ht = v.audioTracks[i];
+            return ht.label || ht.language || ht.id || null;
+          }
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function currentQualityLabel() {
+    var p = document.getElementById('movie_player');
+    try {
+      if (p && p.getPlaybackQualityLabel) {
+        var s = p.getPlaybackQualityLabel();
+        if (s) return s;
+      }
+    } catch (e) {}
+    try {
+      var v = document.querySelector('video');
+      if (v && v.videoHeight > 0) return v.videoHeight + 'p';
+    } catch (e) {}
+    return null;
   }
 
   function readCaptionTracks() {
@@ -257,19 +303,128 @@
 
   function showAudioPicker() {
     var p = document.getElementById('movie_player');
-    if (!p || !p.getAvailableAudioTracks) return;
-    var list = [];
-    try { list = p.getAvailableAudioTracks() || []; } catch (e) {}
-    if (list.length < 2) return;
-    var items = list.map(function (t) {
-      var label = t.displayName || t.name || t.id || 'Unknown';
-      if (t.audioIsDefault) label += ' (Original)';
-      return { label: label, value: t };
-    });
-    showPicker(items, function (v) {
-      try { p.setAudioTrack(v); } catch (e) {}
+    var ytTracks = [];
+    try { if (p && p.getAvailableAudioTracks) ytTracks = p.getAvailableAudioTracks() || []; } catch (e) {}
+
+    var v = document.querySelector('video');
+    var html5Tracks = [];
+    try { if (v && v.audioTracks) for (var i = 0; i < v.audioTracks.length; i++) html5Tracks.push(v.audioTracks[i]); } catch (e) {}
+
+    // Prefer the YT player API surface (setAudioTrack is the proper write
+    // path). Fall back to <video>.audioTracks if YT's surface is empty.
+    var items = [];
+    if (ytTracks.length > 0) {
+      items = ytTracks.map(function (t) {
+        var label = t.displayName || t.name || t.id || 'Unknown';
+        if (t.audioIsDefault) label += ' (Original)';
+        return { label: label, kind: 'yt', value: t };
+      });
+    } else if (html5Tracks.length > 0) {
+      items = html5Tracks.map(function (t) {
+        var label = t.label || t.language || t.id || 'Unknown';
+        if (t.kind === 'main') label += ' (Main)';
+        return { label: label, kind: 'html5', value: t };
+      });
+    }
+
+    if (items.length === 0) {
+      // Truth source for diagnostics — log what we saw before showing the
+      // empty picker so the next probe iteration has data.
+      logAudioState(ytTracks, html5Tracks);
+      showPicker([{ label: 'Single track — no alternates exposed', value: null }], function () {});
+      return;
+    }
+    showPicker(items, function (item) {
+      if (!item) return;
+      try {
+        if (item.kind === 'yt') {
+          p.setAudioTrack(item.value);
+        } else if (item.kind === 'html5') {
+          for (var j = 0; j < v.audioTracks.length; j++) v.audioTracks[j].enabled = false;
+          item.value.enabled = true;
+        }
+      } catch (e) {}
       refreshOverlay();
     });
+  }
+
+  function logAudioState(ytTracks, html5Tracks) {
+    try {
+      var p = document.getElementById('movie_player');
+      var pr = window.ytInitialPlayerResponse || {};
+      var prAudioTracks = (pr.captions && pr.captions.playerCaptionsTracklistRenderer && pr.captions.playerCaptionsTracklistRenderer.audioTracks) || [];
+      var data = {
+        ytAvailable: ytTracks.map(function (t) { return Object.keys(t || {}); }),
+        html5Available: html5Tracks.map(function (t) { return { id: t.id, label: t.label, language: t.language, kind: t.kind, enabled: t.enabled }; }),
+        playerResponseAudioTracks: prAudioTracks,
+        adaptiveFormatsAudio: ((pr.streamingData && pr.streamingData.adaptiveFormats) || [])
+          .filter(function (f) { return f.mimeType && f.mimeType.indexOf('audio') === 0; })
+          .map(function (f) { return { itag: f.itag, audioTrack: f.audioTrack, mimeType: f.mimeType }; })
+          .slice(0, 10),
+      };
+      var msg = '[AudioProbe] ' + JSON.stringify(data);
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.utvProbe) {
+        window.webkit.messageHandlers.utvProbe.postMessage(msg);
+      } else {
+        console.log(msg);
+      }
+    } catch (e) {}
+  }
+
+  function showQualityPicker() {
+    var p = document.getElementById('movie_player');
+    var levels = [];
+    var labels = null;
+    var current = null;
+    try { if (p && p.getAvailableQualityLevels) levels = p.getAvailableQualityLevels() || []; } catch (e) {}
+    try { if (p && p.getAvailableQualityLabels) labels = p.getAvailableQualityLabels(); } catch (e) {}
+    try { if (p && p.getPlaybackQuality) current = p.getPlaybackQuality(); } catch (e) {}
+    var currentLabel = currentQualityLabel();
+
+    var items = [];
+    if (levels.length > 0) {
+      items = levels.map(function (q, i) {
+        var label = (labels && labels[i]) || qualityLabel(q);
+        if (q === current) label += ' · current';
+        return { label: label, value: q };
+      });
+    }
+    items.unshift({ label: 'Now playing: ' + (currentLabel || 'unknown'), value: null });
+
+    showPicker(items, function (q) {
+      if (!q) return;
+      try {
+        if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(q, q);
+        else if (p.setPlaybackQuality) p.setPlaybackQuality(q);
+      } catch (e) {}
+      refreshOverlay();
+    });
+  }
+
+  function qualityLabel(q) {
+    var map = {
+      hd2160: '4K', hd1440: '1440p', hd1080: '1080p',
+      hd720:  '720p', large: '480p', medium: '360p',
+      small:  '240p', tiny:  '144p', auto:   'Auto',
+    };
+    return map[q] || (q || 'Quality');
+  }
+
+  function seekBy(seconds) {
+    // Route through #movie_player.seekTo so seeks queue past pre-rolls
+    // (touching <video>.currentTime would scrub the ad). See finding
+    // 42-7exf6HrM in the probe doc.
+    var p = document.getElementById('movie_player');
+    var v = document.querySelector('video');
+    try {
+      if (p && p.getCurrentTime && p.seekTo) {
+        var t = p.getCurrentTime();
+        p.seekTo(t + seconds, true);
+        return;
+      }
+    } catch (e) {}
+    if (!v) return;
+    try { v.currentTime = Math.max(0, Math.min(v.duration || Infinity, v.currentTime + seconds)); } catch (e) {}
   }
 
   function showPicker(items, onPick) {
@@ -331,8 +486,9 @@
 
   function move(dir) {
     if (isVideo(current)) {
-      if (dir === 'down') { showOverlay(); return; }
-      // up/left/right: nothing yet — left/right scrub is a follow-up.
+      if (dir === 'down')  { showOverlay(); return; }
+      if (dir === 'left')  { seekBy(-10); return; }
+      if (dir === 'right') { seekBy( 10); return; }
       return;
     }
     if (inOverlay(current)) {
@@ -353,6 +509,20 @@
         return;
       }
       nearest(dir);
+      return;
+    }
+    nearest(dir);
+  }
+
+  // Called repeatedly by the host while the user holds left or right.
+  function holdTick(dir) {
+    if (isVideo(current)) {
+      seekBy(dir === 'right' ? 5 : -5);
+      return;
+    }
+    if (inOverlay(current) || inPicker(current)) {
+      nearest(dir);
+      if (inOverlay(current)) resetHideTimer();
       return;
     }
     nearest(dir);
@@ -420,6 +590,8 @@
     move: move,
     activate: activate,
     longPress: longPress,
+    holdTick: holdTick,
+    seekBy: seekBy,
     showOverlay: showOverlay,
     hideOverlay: hideOverlay,
     rescan: pickInitial,

@@ -294,38 +294,41 @@ The reverted commit `1de84bb` had nice tap-vs-hold semantics on the d-pad: tap l
 
 After Step 2 confirms the audio API populates, lift the polling logic from commit `1de84bb` (`preferOriginalAudio()` in focus-shim.js) and call it on `yt-navigate-finish`. The behavior is "if multi-audio, switch from auto-applied dub to original" — high user value, low surface area. Cite the multi-audio finding.
 
-### What's actually shipped (Step 1 + scoped Step 2)
+### What's actually shipped
 
-A minimal overlay bar lives in `Sources/utvCore/Resources/focus-shim.js`:
-two buttons (CC, Audio), summoned by pressing down or long-pressing select
-on the `<video>`, hidden by pressing up or after 4s of inactivity. It's
-deliberately narrower than reverted `51fcd71`:
+A three-button overlay bar lives in `Sources/utvCore/Resources/focus-shim.js`,
+summoned by pressing down or long-pressing select on the `<video>`,
+hidden by pressing up or after 4s of inactivity:
 
-- **No Quality button.** `getAvailableQualityLevels()` only returns
-  `["medium","auto"]` under HLS-via-AVPlayer playback (see 42-7exf6HrM
-  finding). There's nothing meaningful to switch.
-- **CC tap = `toggleSubtitles()`** (verified). Language picker is deferred
-  until the CC-on probe data lands — `updateSubtitlesUserSettings()`'s
-  shape is unconfirmed on tvOS, so we don't write into it yet.
-- **Audio button is hidden when `getAvailableAudioTracks().length < 2`.**
-  This means the chrome degrades cleanly on single-audio videos. If the
-  multi-audio probe (Task #7) shows the API stays empty under HLS, the
-  Audio button never surfaces and we redesign that piece.
-- **Captions track listing reads from `ytInitialPlayerResponse.captions
-  .playerCaptionsTracklistRenderer.captionTracks`** rather than
-  `getOption('captions','tracklist')` — YT's player module API was
-  uncertain on tvOS and the truth source is in the page anyway.
+- **CC** — tap calls `#movie_player.toggleSubtitles()` (verified). Hidden
+  when `ytInitialPlayerResponse.captions` has no tracks. Language picker
+  deferred until the CC-on probe captures `updateSubtitlesUserSettings()`'s
+  shape on tvOS.
+- **Audio** — always visible. Picker reads from both
+  `getAvailableAudioTracks()` (YT player API, write via `setAudioTrack`)
+  and `<video>.audioTracks` (HTML5 API, write via `track.enabled = true`).
+  When neither populates the picker shows "Single track — no alternates
+  exposed" and posts an `[AudioProbe]` payload to the `utvProbe` message
+  handler so the next iteration has data. The HTML5 fallback exists
+  specifically to handle the case where HLS-via-AVPlayer exposes audio
+  renditions to the DOM but not to YT's player API.
+- **Quality** — always visible as a passive label confirming the active
+  rendition (`getPlaybackQualityLabel()` or `<video>.videoHeight`). The
+  picker shows whatever `getAvailableQualityLevels()` returns plus a
+  "Now playing" header line. Useful for confirming what AVPlayer is
+  actually serving us; setting a level is best-effort since AVPlayer
+  drives the negotiation.
 
-This is a "best within verified surface" implementation. When the multi-
-audio probe and CC-on probe land, the language picker and `preferOriginal
-Audio()` resurrection (Step 5) plug in without rewriting the overlay.
+Left/right tap on the `<video>` seeks ±10s; left/right hold scrubs at
+±5s every 150ms. Both routes go through `#movie_player.seekTo(t, true)`
+so seeks queue past pre-rolls.
 
 ### What NOT to build (yet)
 
-- Quality picker. See Step 3.
 - Language picker for CC. Blocked on CC-on probe.
-- `preferOriginalAudio()` automatic switch. Blocked on multi-audio probe
-  showing `getAvailableAudioTracks()` populates.
+- `preferOriginalAudio()` automatic switch. Blocked on the `[AudioProbe]`
+  payload showing where audio tracks actually live on multi-audio
+  videos in this WKWebView.
 - "Open in browser" bridge from tvOS. There's no companion browser; macOS
   retains this affordance.
 

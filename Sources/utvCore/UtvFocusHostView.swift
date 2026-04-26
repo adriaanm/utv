@@ -8,10 +8,12 @@ import WebKit
 // bridge a WKWebView is uninhabitable by anything but the touch surface,
 // and even that doesn't reach most clickable elements on YouTube.
 //
-// Arrow keys → window._utvFocus.move(dir). Select tap → activate(); select
-// long-press (≥650ms) → longPress(), which on the video summons the custom
-// chrome overlay (CC / Audio). Menu / playPause / touchpad gestures bubble
-// up to UIKit so SwiftUI's parent navigation behaves normally.
+// Up/down → window._utvFocus.move(dir). Left/right are deferred until
+// release so we can distinguish a tap (seek ±10 on video, navigate
+// otherwise) from a hold (scrub at ±5 every 150ms). Select tap →
+// activate(); select long-press (≥650ms) → longPress() (summons the
+// custom CC/Audio/Quality overlay on the video). Play/Pause toggles the
+// <video> directly.
 //
 // See docs/tvos-dpad-navigation.md and docs/tvos-yt-api-probe.md.
 final class UtvFocusHostView: UIView {
@@ -20,9 +22,16 @@ final class UtvFocusHostView: UIView {
     override var canBecomeFocused: Bool { true }
     override var preferredFocusEnvironments: [UIFocusEnvironment] { [self] }
 
+    private var horizontalDirection: String?
+    private var horizontalHoldTimer: Timer?
+    private var horizontalScrubTimer: Timer?
+    private var horizontalDidScrub = false
+
     private var selectLongPressTimer: Timer?
     private var selectLongFired = false
 
+    private static let holdThreshold: TimeInterval = 0.35
+    private static let scrubInterval: TimeInterval = 0.15
     private static let longPressThreshold: TimeInterval = 0.65
 
     func attach(_ webView: WKWebView) {
@@ -43,9 +52,10 @@ final class UtvFocusHostView: UIView {
             switch press.type {
             case .upArrow:    forward(direction: "up")
             case .downArrow:  forward(direction: "down")
-            case .leftArrow:  forward(direction: "left")
-            case .rightArrow: forward(direction: "right")
+            case .leftArrow:  startHorizontal("left")
+            case .rightArrow: startHorizontal("right")
             case .select:     startSelect()
+            case .playPause:  togglePlayPause()
             default:          unhandled.insert(press)
             }
         }
@@ -58,8 +68,9 @@ final class UtvFocusHostView: UIView {
         var unhandled: Set<UIPress> = []
         for press in presses {
             switch press.type {
-            case .select: endSelect()
-            default:      unhandled.insert(press)
+            case .leftArrow, .rightArrow: endHorizontal()
+            case .select:                 endSelect()
+            default:                      unhandled.insert(press)
             }
         }
         if !unhandled.isEmpty {
@@ -71,14 +82,67 @@ final class UtvFocusHostView: UIView {
         var unhandled: Set<UIPress> = []
         for press in presses {
             switch press.type {
-            case .select: cancelSelect()
-            default:      unhandled.insert(press)
+            case .leftArrow, .rightArrow: cancelHorizontal()
+            case .select:                 cancelSelect()
+            default:                      unhandled.insert(press)
             }
         }
         if !unhandled.isEmpty {
             super.pressesCancelled(unhandled, with: event)
         }
     }
+
+    // MARK: - Horizontal (left/right) tap-vs-hold
+
+    private func startHorizontal(_ direction: String) {
+        if horizontalDirection != nil { return }
+        horizontalDirection = direction
+        horizontalDidScrub = false
+        horizontalHoldTimer?.invalidate()
+        horizontalHoldTimer = Timer.scheduledTimer(withTimeInterval: Self.holdThreshold, repeats: false) { [weak self] _ in
+            self?.beginScrub()
+        }
+    }
+
+    private func beginScrub() {
+        guard let direction = horizontalDirection else { return }
+        horizontalDidScrub = true
+        scrubTick(direction: direction)
+        horizontalScrubTimer?.invalidate()
+        horizontalScrubTimer = Timer.scheduledTimer(withTimeInterval: Self.scrubInterval, repeats: true) { [weak self] _ in
+            guard let self = self, let dir = self.horizontalDirection else { return }
+            self.scrubTick(direction: dir)
+        }
+    }
+
+    private func scrubTick(direction: String) {
+        webView?.evaluateJavaScript("window._utvFocus && window._utvFocus.holdTick('\(direction)')")
+    }
+
+    private func endHorizontal() {
+        horizontalHoldTimer?.invalidate()
+        horizontalScrubTimer?.invalidate()
+        horizontalHoldTimer = nil
+        horizontalScrubTimer = nil
+        let didScrub = horizontalDidScrub
+        let direction = horizontalDirection
+        horizontalDirection = nil
+        horizontalDidScrub = false
+        if !didScrub, let direction {
+            forward(direction: direction)
+        }
+    }
+
+    private func cancelHorizontal() {
+        horizontalHoldTimer?.invalidate()
+        horizontalScrubTimer?.invalidate()
+        horizontalHoldTimer = nil
+        horizontalScrubTimer = nil
+        horizontalDirection = nil
+        horizontalDidScrub = false
+    }
+
+    // MARK: - Select tap-vs-long-press
 
     private func startSelect() {
         if selectLongPressTimer != nil { return }
@@ -107,12 +171,35 @@ final class UtvFocusHostView: UIView {
         selectLongFired = false
     }
 
+    // MARK: - JS bridge primitives
+
     private func forward(direction: String) {
         webView?.evaluateJavaScript("window._utvFocus && window._utvFocus.move('\(direction)')")
     }
 
     private func activate() {
         webView?.evaluateJavaScript("window._utvFocus && window._utvFocus.activate()")
+    }
+
+    private func togglePlayPause() {
+        // Drive the <video> element directly so play/pause works whether or
+        // not the YT player API is responsive. Falls back to #movie_player
+        // if the raw element rejects play() (some embed surfaces).
+        webView?.evaluateJavaScript("""
+            (function(){
+              var v = document.querySelector('video');
+              if (!v) return;
+              if (v.paused || v.ended) {
+                var p = v.play();
+                if (p && p.catch) p.catch(function(){
+                  var mp = document.getElementById('movie_player');
+                  if (mp && mp.playVideo) mp.playVideo();
+                });
+              } else {
+                v.pause();
+              }
+            })();
+        """)
     }
 }
 #endif
