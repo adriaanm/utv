@@ -292,25 +292,27 @@ extension WebPlayerView {
         }
 
         private func seekTo(_ seconds: Double, in webView: WKWebView) {
+            // Use #movie_player.seekTo so an ongoing ad doesn't get scrubbed
+            // (touching v.currentTime directly seeks whichever video is
+            // currently playing — including the ad). The player queues seeks
+            // until the main video starts. Fall back to v.currentTime only
+            // if the YT player API isn't available.
             let js = """
             (function() {
                 const target = \(seconds);
-                let settled = false;
                 let attempts = 0;
                 function trySeek() {
-                    if (settled || attempts >= 20) return;
+                    if (attempts >= 20) return;
                     attempts++;
+                    const p = document.getElementById('movie_player');
+                    if (p && typeof p.seekTo === 'function') {
+                        try { p.seekTo(target, true); return; } catch(_) {}
+                    }
                     const v = document.querySelector('video');
-                    if (!v || v.readyState < 1) {
-                        setTimeout(trySeek, 500);
-                        return;
+                    if (v && v.readyState >= 1) {
+                        try { v.currentTime = target; return; } catch(_) {}
                     }
-                    if (v.currentTime >= target - 2) {
-                        settled = true;
-                        return;
-                    }
-                    v.currentTime = target;
-                    setTimeout(trySeek, 1000);
+                    setTimeout(trySeek, 500);
                 }
                 trySeek();
             })();
