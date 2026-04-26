@@ -481,38 +481,66 @@
     });
   }
 
-  // Try the YT setAudioTrack path with several track shapes — we don't
-  // know which (if any) it accepts from outside under HLS-via-AVPlayer.
-  // Each attempt is logged so we can see post-hoc which shape took.
+  // Try every known write path with several track shapes — we don't
+  // know which (if any) the YT API accepts from outside under
+  // HLS-via-AVPlayer. Each attempt logs its post-state through dlog
+  // so we can see which path (if any) moves getAudioTrack().id.
   function tryWriteAudioTrack(prTrack) {
     var p = document.getElementById('movie_player');
-    if (!p || !p.setAudioTrack) return;
-    var attempts = [
+    if (!p) { dlog('AudioWrite', 'no movie_player'); return; }
+    var shapes = [
       { id: prTrack.id, xtags: '' },
       { id: prTrack.id, displayName: prTrack.displayName, audioIsDefault: prTrack.audioIsDefault, isAutoDubbed: prTrack.isAutoDubbed },
       { id: prTrack.id },
       prTrack,
     ];
-    for (var i = 0; i < attempts.length; i++) {
-      var a = attempts[i];
-      var idx = i;
-      try { p.setAudioTrack(a); } catch (e) {}
-      // Snapshot the post-write state; if any shape worked,
-      // getAudioTrack().id should change to prTrack.id.
-      (function (attempt, n) {
-        setTimeout(function () {
-          var after = null;
-          try { after = p.getAudioTrack(); } catch (e) {}
-          var msg = '[AudioWrite] attempt=' + n + ' shape=' + JSON.stringify(attempt) +
-                    ' afterId=' + (after && after.id) + ' wantId=' + prTrack.id;
-          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.utvProbe) {
-            window.webkit.messageHandlers.utvProbe.postMessage(msg);
-          } else {
-            console.log(msg);
-          }
-        }, 300 + n * 200);
-      })(a, idx);
+
+    function snapshot() {
+      try { return p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
+      return null;
     }
+
+    var n = 0;
+    function logAfter(method, shape, delay) {
+      var idx = n++;
+      setTimeout(function () {
+        var after = snapshot();
+        dlog('AudioWrite', 'attempt=' + idx + ' method=' + method +
+             ' shape=' + JSON.stringify(shape) +
+             ' afterId=' + (after && after.id) +
+             ' afterKeys=' + (after ? Object.keys(after).join(',') : 'null') +
+             ' wantId=' + prTrack.id);
+      }, delay);
+    }
+
+    // Path 1: setAudioTrack(shape)
+    if (p.setAudioTrack) {
+      shapes.forEach(function (s, i) {
+        try { p.setAudioTrack(s); } catch (e) { dlog('AudioWriteErr', 'setAudioTrack ' + e.message); }
+        logAfter('setAudioTrack', s, 300 + i * 150);
+      });
+    } else {
+      dlog('AudioWrite', 'no setAudioTrack on player');
+    }
+
+    // Path 2: setOption('audio','track',shape) — symmetric with the
+    // captions API (setOption('captions','track', track)).
+    if (p.setOption) {
+      try { if (p.loadModule) p.loadModule('audio'); } catch (e) {}
+      shapes.forEach(function (s, i) {
+        try { p.setOption('audio', 'track', s); }
+        catch (e) { dlog('AudioWriteErr', 'setOption ' + e.message); }
+        logAfter('setOption', s, 1200 + i * 150);
+      });
+    } else {
+      dlog('AudioWrite', 'no setOption on player');
+    }
+
+    // Path 3: click YT's own audio-track button if it surfaces — no
+    // tvOS sighting yet, but worth a probe so we know.
+    var ytBtn = document.querySelector('.ytp-audio-tracks-button, .ytp-audio-button');
+    dlog('AudioWrite', ytBtn ? ('found YT audio button: ' + describe(ytBtn))
+                              : 'no .ytp-audio-tracks-button in DOM');
   }
 
   function logAudioState(ytTracks, html5Tracks) {
