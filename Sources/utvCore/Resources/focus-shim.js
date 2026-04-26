@@ -49,13 +49,38 @@
     return true;
   }
 
-  function scan() {
-    var nodes = document.querySelectorAll(FOCUSABLE);
+  function scan(scope) {
+    var root = scope || document;
+    var nodes = root.querySelectorAll(FOCUSABLE);
     var out = [];
     for (var i = 0; i < nodes.length; i++) {
       if (visible(nodes[i])) out.push(nodes[i]);
     }
     return out;
+  }
+
+  // Lightweight remote-debugging channel — posts to the WKScriptMessage
+  // bridge so /just probe-grep can show focus/activate decisions while
+  // we figure out picker behavior on hardware.
+  function dlog(tag, msg) {
+    try {
+      var payload = '[' + tag + '] ' + msg;
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.utvProbe) {
+        window.webkit.messageHandlers.utvProbe.postMessage(payload);
+      } else {
+        console.log(payload);
+      }
+    } catch (e) {}
+  }
+
+  function describe(el) {
+    if (!el) return 'null';
+    var tag = el.tagName || '?';
+    var id = el.id ? '#' + el.id : '';
+    var cls = (el.className && typeof el.className === 'string') ? '.' + el.className.split(/\s+/).slice(0, 2).join('.') : '';
+    var text = '';
+    try { text = (el.textContent || '').trim().slice(0, 30); } catch (e) {}
+    return tag + id + cls + (text ? '[' + text + ']' : '');
   }
 
   function center(r) {
@@ -87,9 +112,9 @@
     setFocus(list[0]);
   }
 
-  function nearest(dir) {
+  function nearest(dir, scope) {
     if (!current || !document.contains(current)) { pickInitial(); return; }
-    var list = scan();
+    var list = scan(scope);
     var fromR = current.getBoundingClientRect();
     var from = center(fromR);
 
@@ -179,13 +204,30 @@
     var bar = document.getElementById('utv-overlay');
     bar.style.display = 'flex';
     refreshOverlay();
-    setTimeout(function () {
+    claimFocus(function () {
       var first = document.getElementById('utv-btn-cc');
-      if (first && visible(first)) { setFocus(first); return; }
+      if (first && visible(first)) return first;
       var any = bar.querySelector('button');
-      if (any && visible(any)) setFocus(any);
-    }, 50);
+      if (any && visible(any)) return any;
+      return null;
+    }, 'overlay');
     resetHideTimer();
+  }
+
+  // Synchronous focus + double-rAF retry. Required because picker/overlay
+  // buttons are sometimes still laying out when the host's evaluateJavaScript
+  // returns; a setTimeout(50) was unreliable on hardware. We also re-assert
+  // focus once mutations settle to outlast YouTube's SPA scrubbing.
+  function claimFocus(getTarget, tag) {
+    var t1 = getTarget();
+    if (t1) setFocus(t1);
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        var t2 = getTarget();
+        if (t2 && current !== t2) setFocus(t2);
+        dlog('FocusClaim', tag + ' -> ' + describe(current));
+      });
+    });
   }
 
   function hideOverlay() {
@@ -611,10 +653,7 @@
       modal.appendChild(b);
     });
     document.body.appendChild(modal);
-    setTimeout(function () {
-      var first = modal.querySelector('button');
-      if (first) setFocus(first);
-    }, 50);
+    claimFocus(function () { return modal.querySelector('button'); }, 'picker');
   }
 
   function closePicker() {
@@ -632,10 +671,19 @@
   // ===== Public API =====
 
   function move(dir) {
+    dlog('Move', dir + ' from ' + describe(current));
     if (isVideo(current)) {
       if (dir === 'down')  { showOverlay(); return; }
       if (dir === 'left')  { seekBy(-10); return; }
       if (dir === 'right') { seekBy( 10); return; }
+      return;
+    }
+    if (inPicker(current)) {
+      if (dir === 'left' || dir === 'right') {
+        closePicker();
+        return;
+      }
+      nearest(dir, document.getElementById('utv-picker'));
       return;
     }
     if (inOverlay(current)) {
@@ -646,16 +694,8 @@
         return;
       }
       if (dir === 'down') return;
-      nearest(dir);
+      nearest(dir, document.getElementById('utv-overlay'));
       resetHideTimer();
-      return;
-    }
-    if (inPicker(current)) {
-      if (dir === 'left' || dir === 'right') {
-        closePicker();
-        return;
-      }
-      nearest(dir);
       return;
     }
     nearest(dir);
@@ -667,15 +707,20 @@
       seekBy(dir === 'right' ? 5 : -5);
       return;
     }
-    if (inOverlay(current) || inPicker(current)) {
-      nearest(dir);
-      if (inOverlay(current)) resetHideTimer();
+    if (inPicker(current)) {
+      nearest(dir, document.getElementById('utv-picker'));
+      return;
+    }
+    if (inOverlay(current)) {
+      nearest(dir, document.getElementById('utv-overlay'));
+      resetHideTimer();
       return;
     }
     nearest(dir);
   }
 
   function activate() {
+    dlog('Activate', describe(current));
     if (!current) return;
     if (isVideo(current)) {
       if (current.paused) { try { current.play();  } catch (e) {} }
@@ -689,6 +734,7 @@
   }
 
   function longPress() {
+    dlog('LongPress', describe(current));
     if (isVideo(current)) {
       showOverlay();
       return;
