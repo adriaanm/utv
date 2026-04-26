@@ -351,7 +351,16 @@ extension WebPlayerView {
             tp-yt-app-drawer,
             ytd-popup-container,
             .ytp-chrome-top,
+            .ytp-chrome-bottom,
+            .ytp-gradient-top,
+            .ytp-gradient-bottom,
             .ytp-pause-overlay,
+            .ytp-pause-overlay-container,
+            .ytp-ce-element,
+            .ytp-cards-teaser,
+            .ytp-iv-player-content,
+            .ytp-cued-thumbnail-overlay,
+            .ytp-suggested-action,
             #chat { display: none !important; }
 
             ytd-app { overflow: hidden !important; }

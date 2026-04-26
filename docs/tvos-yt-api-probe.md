@@ -294,11 +294,40 @@ The reverted commit `1de84bb` had nice tap-vs-hold semantics on the d-pad: tap l
 
 After Step 2 confirms the audio API populates, lift the polling logic from commit `1de84bb` (`preferOriginalAudio()` in focus-shim.js) and call it on `yt-navigate-finish`. The behavior is "if multi-audio, switch from auto-applied dub to original" — high user value, low surface area. Cite the multi-audio finding.
 
-### What NOT to build
+### What's actually shipped (Step 1 + scoped Step 2)
 
-- Custom overlay bar (the broad scope of reverted commit `51fcd71`). Too much surface area, too coupled to player internals, broke under YouTube SPA shifts. Long-press select → context menus is enough; we don't need always-on chrome.
+A minimal overlay bar lives in `Sources/utvCore/Resources/focus-shim.js`:
+two buttons (CC, Audio), summoned by pressing down or long-pressing select
+on the `<video>`, hidden by pressing up or after 4s of inactivity. It's
+deliberately narrower than reverted `51fcd71`:
+
+- **No Quality button.** `getAvailableQualityLevels()` only returns
+  `["medium","auto"]` under HLS-via-AVPlayer playback (see 42-7exf6HrM
+  finding). There's nothing meaningful to switch.
+- **CC tap = `toggleSubtitles()`** (verified). Language picker is deferred
+  until the CC-on probe data lands — `updateSubtitlesUserSettings()`'s
+  shape is unconfirmed on tvOS, so we don't write into it yet.
+- **Audio button is hidden when `getAvailableAudioTracks().length < 2`.**
+  This means the chrome degrades cleanly on single-audio videos. If the
+  multi-audio probe (Task #7) shows the API stays empty under HLS, the
+  Audio button never surfaces and we redesign that piece.
+- **Captions track listing reads from `ytInitialPlayerResponse.captions
+  .playerCaptionsTracklistRenderer.captionTracks`** rather than
+  `getOption('captions','tracklist')` — YT's player module API was
+  uncertain on tvOS and the truth source is in the page anyway.
+
+This is a "best within verified surface" implementation. When the multi-
+audio probe and CC-on probe land, the language picker and `preferOriginal
+Audio()` resurrection (Step 5) plug in without rewriting the overlay.
+
+### What NOT to build (yet)
+
 - Quality picker. See Step 3.
-- "Open in browser" bridge from tvOS. There's no companion browser; macOS retains this affordance.
+- Language picker for CC. Blocked on CC-on probe.
+- `preferOriginalAudio()` automatic switch. Blocked on multi-audio probe
+  showing `getAvailableAudioTracks()` populates.
+- "Open in browser" bridge from tvOS. There's no companion browser; macOS
+  retains this affordance.
 
 ## Out of scope
 
