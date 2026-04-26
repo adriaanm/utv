@@ -240,12 +240,27 @@
     }
   }
 
+  // Pick the first non-empty string field — ignores numeric IDs that
+  // would otherwise leak into the UI as an opaque number.
+  function pickStringField(obj, keys) {
+    if (!obj) return null;
+    for (var i = 0; i < keys.length; i++) {
+      var v = obj[keys[i]];
+      if (typeof v === 'string' && v.length > 0) return v;
+    }
+    return null;
+  }
+
+  var AUDIO_TRACK_NAME_KEYS = ['displayName', 'name', 'languageName', 'label', 'language'];
+  var HTML5_AUDIO_NAME_KEYS = ['label', 'language', 'kind'];
+
   function currentAudioLabel() {
     var p = document.getElementById('movie_player');
     try {
       if (p && p.getAudioTrack) {
         var t = p.getAudioTrack();
-        if (t && (t.displayName || t.name)) return t.displayName || t.name;
+        var s = pickStringField(t, AUDIO_TRACK_NAME_KEYS);
+        if (s) return s;
       }
     } catch (e) {}
     try {
@@ -253,8 +268,9 @@
       if (v && v.audioTracks) {
         for (var i = 0; i < v.audioTracks.length; i++) {
           if (v.audioTracks[i].enabled) {
-            var ht = v.audioTracks[i];
-            return ht.label || ht.language || ht.id || null;
+            var lbl = pickStringField(v.audioTracks[i], HTML5_AUDIO_NAME_KEYS);
+            if (lbl) return lbl;
+            return 'Track ' + (i + 1);
           }
         }
       }
@@ -263,16 +279,20 @@
   }
 
   function currentQualityLabel() {
+    // videoHeight is the AVPlayer truth source — when YT serves HLS to
+    // tvOS' native player, getPlaybackQualityLabel() can stay stuck on
+    // "Medium" while the video is actually rendering at 1080p. Read the
+    // dimensions first.
+    try {
+      var v = document.querySelector('video');
+      if (v && v.videoHeight > 0) return v.videoHeight + 'p';
+    } catch (e) {}
     var p = document.getElementById('movie_player');
     try {
       if (p && p.getPlaybackQualityLabel) {
         var s = p.getPlaybackQualityLabel();
-        if (s) return s;
+        if (typeof s === 'string' && s.length > 0) return s;
       }
-    } catch (e) {}
-    try {
-      var v = document.querySelector('video');
-      if (v && v.videoHeight > 0) return v.videoHeight + 'p';
     } catch (e) {}
     return null;
   }
@@ -314,23 +334,25 @@
     // path). Fall back to <video>.audioTracks if YT's surface is empty.
     var items = [];
     if (ytTracks.length > 0) {
-      items = ytTracks.map(function (t) {
-        var label = t.displayName || t.name || t.id || 'Unknown';
+      items = ytTracks.map(function (t, i) {
+        var label = pickStringField(t, AUDIO_TRACK_NAME_KEYS) || ('Track ' + (i + 1));
         if (t.audioIsDefault) label += ' (Original)';
         return { label: label, kind: 'yt', value: t };
       });
     } else if (html5Tracks.length > 0) {
-      items = html5Tracks.map(function (t) {
-        var label = t.label || t.language || t.id || 'Unknown';
+      items = html5Tracks.map(function (t, i) {
+        var label = pickStringField(t, HTML5_AUDIO_NAME_KEYS) || ('Track ' + (i + 1));
         if (t.kind === 'main') label += ' (Main)';
         return { label: label, kind: 'html5', value: t };
       });
     }
 
+    // Always log on Audio click — we want the shape of what's actually
+    // exposed, not just the empty case, since "the displayName is a
+    // number" is the kind of bug we can only fix by seeing the data.
+    logAudioState(ytTracks, html5Tracks);
+
     if (items.length === 0) {
-      // Truth source for diagnostics — log what we saw before showing the
-      // empty picker so the next probe iteration has data.
-      logAudioState(ytTracks, html5Tracks);
       showPicker([{ label: 'Single track — no alternates exposed', value: null }], function () {});
       return;
     }
@@ -353,9 +375,16 @@
       var p = document.getElementById('movie_player');
       var pr = window.ytInitialPlayerResponse || {};
       var prAudioTracks = (pr.captions && pr.captions.playerCaptionsTracklistRenderer && pr.captions.playerCaptionsTracklistRenderer.audioTracks) || [];
+      var current = null;
+      try { current = p && p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
       var data = {
-        ytAvailable: ytTracks.map(function (t) { return Object.keys(t || {}); }),
-        html5Available: html5Tracks.map(function (t) { return { id: t.id, label: t.label, language: t.language, kind: t.kind, enabled: t.enabled }; }),
+        ytCurrent: shallowDump(current),
+        ytCurrentKeys: current ? Object.keys(current) : [],
+        ytAvailable: ytTracks.map(shallowDump),
+        ytAvailableKeys: ytTracks.map(function (t) { return t ? Object.keys(t) : []; }),
+        html5Available: html5Tracks.map(function (t) {
+          return { id: t.id, label: t.label, language: t.language, kind: t.kind, enabled: t.enabled, sourceBuffer: !!t.sourceBuffer };
+        }),
         playerResponseAudioTracks: prAudioTracks,
         adaptiveFormatsAudio: ((pr.streamingData && pr.streamingData.adaptiveFormats) || [])
           .filter(function (f) { return f.mimeType && f.mimeType.indexOf('audio') === 0; })
@@ -369,6 +398,21 @@
         console.log(msg);
       }
     } catch (e) {}
+  }
+
+  function shallowDump(o) {
+    if (!o || typeof o !== 'object') return o;
+    var out = {};
+    for (var k in o) {
+      try {
+        var v = o[k];
+        var t = typeof v;
+        if (t === 'function') continue;
+        if (t === 'object' && v !== null) { out[k] = '[object]'; continue; }
+        out[k] = v;
+      } catch (e) {}
+    }
+    return out;
   }
 
   function showQualityPicker() {
