@@ -257,16 +257,48 @@ The goal of each finding is a sentence we can paste into the chrome implementati
 
 ## Mapping findings → chrome design
 
-Once the surface is mapped, the chrome rewrite proceeds with explicit citations to findings:
+The verified surface (as of 2026-04-26) supports the following implementation
+plan. Each step cites the finding that justifies its API choice, so a future
+YouTube SPA shift that breaks an assumption sends us back to the lab notebook
+rather than to a fresh round of guessing.
 
-```
-// Audio: API getter not exposed on tvOS (see findings 2026-04-NN).
-// Truth source is ytInitialPlayerResponse.streamingData.adaptiveFormats[].audioTrack;
-// selection driven by clicking the YT settings menu's audio submenu items.
-function listAudioTracks() { … }
-```
+### Step 1 — Captions chrome (no probe blockers)
 
-That citation chain is what stops us from re-shipping the assumptions of the reverted commits.
+Methods available, all verified in 42-7exf6HrM finding:
+
+- `p.toggleSubtitles()` — on/off
+- `p.isSubtitlesOn()` — current state for rendering
+- `p.getSubtitlesUserSettings()` — current settings shape (capture under "CC-on probe" stimulus)
+- `p.updateSubtitlesUserSettings(settings)` — write language/style
+
+Track listing comes from `ytInitialPlayerResponse.captions.playerCaptionsTracklistRenderer.captionTracks` (already in the probe payload). Translation targets from `translationLanguages` on the same renderer.
+
+UX: long-press select on the video opens a CC menu with: Off, each `captionTracks[i]`, then the translation submenu (large — populate lazily). Toggling cancels by re-pressing select. Cite this finding when shipping.
+
+### Step 2 — Audio track switcher (gated on multi-audio probe)
+
+Conditional on the next finding (multi-audio video stimulus):
+
+- **If `p.getAvailableAudioTracks()` populates** under HLS multi-audio: resurrect the `preferOriginalAudio()` behavior from reverted commit `1de84bb` (poll the list on yt-navigate-finish, switch to `audioIsDefault: true`, fallback to displayName containing "original"). Plus a manual picker on long-press select, sub-row of the CC menu.
+- **If `p.getAvailableAudioTracks()` returns `[]`** even for multi-audio HLS: the player JS isn't doing track negotiation; AVPlayer is. Audio chrome would have to drive YouTube's native settings-menu DOM (click `.ytp-settings-button`, walk menuitems, click "Audio track"). This is fragile but workable — the probe already captures menu DOM via `probeSettingsMenu({ openMenu: true })`.
+
+### Step 3 — Skip quality picker
+
+Justified by the 42-7exf6HrM finding: HLS via AVPlayer auto-adapts. `getAvailableQualityLevels()` returns `["medium","auto"]` regardless of the actual rendition. There's nothing meaningful to pick. Show `getPlaybackQualityLabel()` as a passive label if at all.
+
+### Step 4 — Seek/scrub UX (independent of player API)
+
+The reverted commit `1de84bb` had nice tap-vs-hold semantics on the d-pad: tap left/right = seek 10s, hold = scrub at 5s/150ms. The implementation lived in `UtvFocusHostView.swift` (Swift-side gesture handling) and `focus-shim.js` (JS-side seek dispatch). Now that `seekTo` is verified to route through `#movie_player.seekTo(t, true)` (ad-aware), the host-side gesture handling can be resurrected on its own — this isn't gated on any probe.
+
+### Step 5 — `preferOriginalAudio` resurrection
+
+After Step 2 confirms the audio API populates, lift the polling logic from commit `1de84bb` (`preferOriginalAudio()` in focus-shim.js) and call it on `yt-navigate-finish`. The behavior is "if multi-audio, switch from auto-applied dub to original" — high user value, low surface area. Cite the multi-audio finding.
+
+### What NOT to build
+
+- Custom overlay bar (the broad scope of reverted commit `51fcd71`). Too much surface area, too coupled to player internals, broke under YouTube SPA shifts. Long-press select → context menus is enough; we don't need always-on chrome.
+- Quality picker. See Step 3.
+- "Open in browser" bridge from tvOS. There's no companion browser; macOS retains this affordance.
 
 ## Out of scope
 
