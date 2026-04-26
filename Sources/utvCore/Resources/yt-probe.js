@@ -264,22 +264,52 @@
     var p = document.getElementById('movie_player');
     if (!p) return { unavailable: 'no #movie_player' };
     return {
-      available: safe(function () { return p.getAvailableQualityLevels(); }),
-      current: safe(function () { return p.getPlaybackQuality(); }),
-      currentLevel: safe(function () { return p.getPlaybackQualityLabel && p.getPlaybackQualityLabel(); }),
+      available:        safe(function () { return p.getAvailableQualityLevels(); }),
+      availableData:    safe(function () { return p.getAvailableQualityData && p.getAvailableQualityData(); }),
+      availableLabels:  safe(function () { return p.getAvailableQualityLabels && p.getAvailableQualityLabels(); }),
+      current:          safe(function () { return p.getPlaybackQuality(); }),
+      currentLabel:     safe(function () { return p.getPlaybackQualityLabel && p.getPlaybackQualityLabel(); }),
+      max:              safe(function () { return p.getMaxPlaybackQuality && p.getMaxPlaybackQuality(); }),
+      preferred:        safe(function () { return p.getPreferredQuality && p.getPreferredQuality(); }),
+      userPref:         safe(function () { return p.getUserPlaybackQualityPreference && p.getUserPlaybackQualityPreference(); }),
     };
   }
 
   function probeAudioApi() {
-    // The reverted custom chrome assumed these existed. Probe verifies.
+    // The reverted custom chrome assumed these existed. Probe verifies — and,
+    // for multi-audio videos, captures the actual track-list shape so the
+    // chrome implementation knows what to switch on (id? itag? name?).
     var p = document.getElementById('movie_player');
     if (!p) return { unavailable: 'no #movie_player' };
     return {
       hasGetAvailableAudioTracks: typeof p.getAvailableAudioTracks === 'function',
       hasGetAudioTrack:           typeof p.getAudioTrack === 'function',
       hasSetAudioTrack:           typeof p.setAudioTrack === 'function',
-      available: safe(function () { return p.getAvailableAudioTracks(); }),
-      current:   safe(function () { return p.getAudioTrack(); }),
+      available:        safe(function () { return p.getAvailableAudioTracks(); }),
+      current:          safe(function () { return p.getAudioTrack(); }),
+      state:            safe(function () { return p.getAudioTrackState && p.getAudioTrackState(); }),
+      hasDrc:           safe(function () { return p.hasDrcAudioTrack && p.hasDrcAudioTrack(); }),
+      hasHqa:           safe(function () { return p.hasHqaAudioTrack && p.hasHqaAudioTrack(); }),
+      gapless:          safe(function () { return p.supportsGaplessAudio && p.supportsGaplessAudio(); }),
+      qualitySetting:   safe(function () { return p.getAudioQualitySettingState && p.getAudioQualitySettingState(); }),
+      userQualityPref:  safe(function () { return p.getUserAudioQualitySetting && p.getUserAudioQualitySetting(); }),
+    };
+  }
+
+  function probeCaptionsApi() {
+    // Captions are the chrome surface most likely to ship first (works
+    // without MSE). Capture the actual settings shape so updateSubtitlesUserSettings
+    // can be driven correctly.
+    var p = document.getElementById('movie_player');
+    if (!p) return { unavailable: 'no #movie_player' };
+    return {
+      hasToggleSubtitles:           typeof p.toggleSubtitles === 'function',
+      hasIsSubtitlesOn:             typeof p.isSubtitlesOn === 'function',
+      hasGetSubtitlesUserSettings:  typeof p.getSubtitlesUserSettings === 'function',
+      hasUpdateSubtitlesUserSettings: typeof p.updateSubtitlesUserSettings === 'function',
+      isOn:           safe(function () { return p.isSubtitlesOn && p.isSubtitlesOn(); }),
+      userSettings:   safe(function () { return p.getSubtitlesUserSettings && p.getSubtitlesUserSettings(); }),
+      windowId:       safe(function () { return p.getCaptionWindowContainerId && p.getCaptionWindowContainerId(); }),
     };
   }
 
@@ -338,6 +368,7 @@
       playerResponse: probePlayerResponse(),
       qualityApi: probeQualityApi(),
       audioApi: probeAudioApi(),
+      captionsApi: probeCaptionsApi(),
       settingsMenu: probeSettingsMenu(opts),
     };
   }
