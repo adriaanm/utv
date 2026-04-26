@@ -233,6 +233,20 @@ The reverted commits weren't wrong about which method names exist — they were 
 
 This is enough to drop Path A. We're not going to chase the `_WKFeature` table; even if MSE turns on, the AVPlayer HLS path probably stays (and gives us 1080p plus better battery). The chrome can be built on the surface we already verified.
 
+### 2026-04-26 — multi-audio dubbed video: tracks live only in `playerResponse.streamingData.adaptiveFormats[].audioTrack`
+
+- **Stimulus**: a French-original video YouTube has auto-dubbed to English. Two language tracks expected.
+- **`#movie_player.getAvailableAudioTracks()` returns `[]`**. Confirmed: the YT player API does not enumerate alternate audio renditions on tvOS HLS-via-AVPlayer.
+- **`#movie_player.getAudioTrack()` returns `{id: "und", xtags: "", ...}`** — a stub track with `id: "und"` (undetermined). YT's player JS doesn't know which rendition AVPlayer is actually playing.
+- **`<video>.audioTracks` exposes only the active track**, with empty `label`, empty `language`, empty `kind`, `id: "8"`, `enabled: true`. AVPlayer doesn't expose alternates to the DOM until selected. (And we have no reliable way to select them via HTML5, since they're not in the list.)
+- **Truth source: `ytInitialPlayerResponse.streamingData.adaptiveFormats[].audioTrack`**. Each adaptive format that's an audio rendition carries `{ id, displayName, audioIsDefault, isAutoDubbed }`. Multiple itags duplicate the same track at different audio qualities; dedup by `id`. For this stimulus, two unique ids: `"en-US.10"` (audioIsDefault, isAutoDubbed) and `"fr-FR.4"` (the original).
+- **`playerResponse.captions.playerCaptionsTracklistRenderer.audioTracks`** also lists the IDs (`{ captionTrackIndices, audioTrackId }`) but without displayName — useful as a sanity-check, not as the primary source.
+- **Write path: unverified yet.** `setAudioTrack` exists on the prototype; we ship a `tryWriteAudioTrack(prTrack)` that calls it with four shape attempts (`{id, xtags:""}`, `{id, displayName, audioIsDefault, isAutoDubbed}`, `{id}`, the playerResponse track verbatim) and posts an `[AudioWrite]` payload after each so we can see which (if any) sticks. Run the picker, pick the original track, and read the log to find out.
+
+**Implication for chrome.** Audio picker now reads from `adaptiveFormats[].audioTrack` (deduped). The button's current-track label looks up `getAudioTrack().id` against that list — but since the id is usually `"und"`, the label falls back to whichever playerResponse track has `audioIsDefault: true` (typically the auto-dubbed track on multi-audio videos). The user complaint that triggered this finding was the picker showing "Track 1" for both tracks: that came from `<video>.audioTracks[0].id === "8"` being the only data we had. Now the picker is sourced from the right place.
+
+The `[AudioWrite]` instrumentation will tell us whether `setAudioTrack` is even effective. If it's not, the next iteration is a different write surface — likely the YT chrome's `.ytp-audio-tracks-button` clicked programmatically, or a URL-level reload with a language preference.
+
 ### 2026-04-26 — next experiment: probe WebKit's `_WKFeature` table on tvOS — DEFERRED
 
 Deferred because the 42-7exf6HrM finding shows playback works at 1080p without MSE (HLS via native AVPlayer). The chrome we want to build only needs the player JS surface that's already populated, not MSE. Coming back to `_WKFeature` would only matter if we discover the audio-track API is also empty for genuinely multi-audio videos *and* the only path to populate it is MSE-on. Punt until the multi-audio stimulus actually fails.

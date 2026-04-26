@@ -254,15 +254,64 @@
   var AUDIO_TRACK_NAME_KEYS = ['displayName', 'name', 'languageName', 'label', 'language'];
   var HTML5_AUDIO_NAME_KEYS = ['label', 'language', 'kind'];
 
+  function readAudioTracksFromPlayerResponse() {
+    // Truth source: streamingData.adaptiveFormats lists every audio
+    // rendition (often duplicated across audio qualities — itag 140 mp4
+    // + itag 249 opus + itag 251 opus). Dedup by audioTrack.id.
+    // Confirmed via [AudioProbe] dump on 2026-04-26 dubbed video:
+    // getAvailableAudioTracks() returns []; <video>.audioTracks exposes
+    // only the active track with empty label. This is the only place
+    // the language list actually lives on tvOS HLS-via-AVPlayer.
+    try {
+      var pr = window.ytInitialPlayerResponse;
+      if (!pr || !pr.streamingData) return [];
+      var formats = pr.streamingData.adaptiveFormats || [];
+      var byId = {};
+      for (var i = 0; i < formats.length; i++) {
+        var f = formats[i];
+        if (!f.audioTrack || !f.audioTrack.id) continue;
+        var t = f.audioTrack;
+        if (!byId[t.id]) {
+          byId[t.id] = {
+            id: t.id,
+            displayName: t.displayName || '',
+            audioIsDefault: !!t.audioIsDefault,
+            isAutoDubbed: !!t.isAutoDubbed,
+          };
+        }
+      }
+      var out = [];
+      for (var k in byId) out.push(byId[k]);
+      return out;
+    } catch (e) { return []; }
+  }
+
   function currentAudioLabel() {
     var p = document.getElementById('movie_player');
+    var prTracks = readAudioTracksFromPlayerResponse();
+
+    // YT's getAudioTrack() typically returns {id: "und"} on tvOS HLS, so
+    // its track id alone isn't reliable. Try it first anyway in case
+    // setAudioTrack has updated the state.
+    var ytTrackId = null;
     try {
       if (p && p.getAudioTrack) {
         var t = p.getAudioTrack();
+        if (t && typeof t.id === 'string' && t.id !== 'und' && t.id.length > 0) {
+          ytTrackId = t.id;
+        }
         var s = pickStringField(t, AUDIO_TRACK_NAME_KEYS);
         if (s) return s;
       }
     } catch (e) {}
+    if (ytTrackId) {
+      for (var i = 0; i < prTracks.length; i++) {
+        if (prTracks[i].id === ytTrackId) return prTracks[i].displayName || ytTrackId;
+      }
+      return ytTrackId;
+    }
+
+    // Fall back to HTML5 audioTracks if YT exposed nothing.
     try {
       var v = document.querySelector('video');
       if (v && v.audioTracks) {
@@ -270,11 +319,19 @@
           if (v.audioTracks[i].enabled) {
             var lbl = pickStringField(v.audioTracks[i], HTML5_AUDIO_NAME_KEYS);
             if (lbl) return lbl;
-            return 'Track ' + (i + 1);
           }
         }
       }
     } catch (e) {}
+
+    // Default assumption: whichever playerResponse track is marked
+    // audioIsDefault is what AVPlayer is rendering. On a multi-audio
+    // video this surfaces e.g. "English (US)" instead of "Audio".
+    for (var i = 0; i < prTracks.length; i++) {
+      if (prTracks[i].audioIsDefault && prTracks[i].displayName) {
+        return prTracks[i].displayName;
+      }
+    }
     return null;
   }
 
@@ -323,6 +380,8 @@
 
   function showAudioPicker() {
     var p = document.getElementById('movie_player');
+    var prTracks = readAudioTracksFromPlayerResponse();
+
     var ytTracks = [];
     try { if (p && p.getAvailableAudioTracks) ytTracks = p.getAvailableAudioTracks() || []; } catch (e) {}
 
@@ -330,27 +389,35 @@
     var html5Tracks = [];
     try { if (v && v.audioTracks) for (var i = 0; i < v.audioTracks.length; i++) html5Tracks.push(v.audioTracks[i]); } catch (e) {}
 
-    // Prefer the YT player API surface (setAudioTrack is the proper write
-    // path). Fall back to <video>.audioTracks if YT's surface is empty.
+    logAudioState(ytTracks, html5Tracks);
+
+    var ytCurrent = null;
+    try { ytCurrent = p && p.getAudioTrack && p.getAudioTrack(); } catch (e) {}
+    var ytCurrentId = (ytCurrent && typeof ytCurrent.id === 'string' && ytCurrent.id !== 'und') ? ytCurrent.id : null;
+
     var items = [];
-    if (ytTracks.length > 0) {
+    if (prTracks.length >= 2) {
+      items = prTracks.map(function (t) {
+        var label = t.displayName || t.id;
+        if (t.audioIsDefault) label += ' (Default)';
+        if (t.isAutoDubbed)   label += ' · auto-dubbed';
+        var checked = ytCurrentId === t.id;
+        if (checked) label = '✓ ' + label;
+        return { label: label, kind: 'pr', value: t };
+      });
+    } else if (ytTracks.length >= 2) {
       items = ytTracks.map(function (t, i) {
         var label = pickStringField(t, AUDIO_TRACK_NAME_KEYS) || ('Track ' + (i + 1));
-        if (t.audioIsDefault) label += ' (Original)';
+        if (t.audioIsDefault) label += ' (Default)';
         return { label: label, kind: 'yt', value: t };
       });
-    } else if (html5Tracks.length > 0) {
+    } else if (html5Tracks.length >= 2) {
       items = html5Tracks.map(function (t, i) {
         var label = pickStringField(t, HTML5_AUDIO_NAME_KEYS) || ('Track ' + (i + 1));
         if (t.kind === 'main') label += ' (Main)';
         return { label: label, kind: 'html5', value: t };
       });
     }
-
-    // Always log on Audio click — we want the shape of what's actually
-    // exposed, not just the empty case, since "the displayName is a
-    // number" is the kind of bug we can only fix by seeing the data.
-    logAudioState(ytTracks, html5Tracks);
 
     if (items.length === 0) {
       showPicker([{ label: 'Single track — no alternates exposed', value: null }], function () {});
@@ -359,7 +426,9 @@
     showPicker(items, function (item) {
       if (!item) return;
       try {
-        if (item.kind === 'yt') {
+        if (item.kind === 'pr') {
+          tryWriteAudioTrack(item.value);
+        } else if (item.kind === 'yt') {
           p.setAudioTrack(item.value);
         } else if (item.kind === 'html5') {
           for (var j = 0; j < v.audioTracks.length; j++) v.audioTracks[j].enabled = false;
@@ -368,6 +437,40 @@
       } catch (e) {}
       refreshOverlay();
     });
+  }
+
+  // Try the YT setAudioTrack path with several track shapes — we don't
+  // know which (if any) it accepts from outside under HLS-via-AVPlayer.
+  // Each attempt is logged so we can see post-hoc which shape took.
+  function tryWriteAudioTrack(prTrack) {
+    var p = document.getElementById('movie_player');
+    if (!p || !p.setAudioTrack) return;
+    var attempts = [
+      { id: prTrack.id, xtags: '' },
+      { id: prTrack.id, displayName: prTrack.displayName, audioIsDefault: prTrack.audioIsDefault, isAutoDubbed: prTrack.isAutoDubbed },
+      { id: prTrack.id },
+      prTrack,
+    ];
+    for (var i = 0; i < attempts.length; i++) {
+      var a = attempts[i];
+      var idx = i;
+      try { p.setAudioTrack(a); } catch (e) {}
+      // Snapshot the post-write state; if any shape worked,
+      // getAudioTrack().id should change to prTrack.id.
+      (function (attempt, n) {
+        setTimeout(function () {
+          var after = null;
+          try { after = p.getAudioTrack(); } catch (e) {}
+          var msg = '[AudioWrite] attempt=' + n + ' shape=' + JSON.stringify(attempt) +
+                    ' afterId=' + (after && after.id) + ' wantId=' + prTrack.id;
+          if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.utvProbe) {
+            window.webkit.messageHandlers.utvProbe.postMessage(msg);
+          } else {
+            console.log(msg);
+          }
+        }, 300 + n * 200);
+      })(a, idx);
+    }
   }
 
   function logAudioState(ytTracks, html5Tracks) {
