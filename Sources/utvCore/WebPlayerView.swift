@@ -77,6 +77,24 @@ extension WebPlayerView {
         }
 
         #if os(tvOS)
+        // HLS master-playlist rewriter — see Resources/hls-rewriter.js and
+        // docs/tvos-yt-api-probe.md. On tvOS WebKit (no MSE) YouTube hands
+        // AVPlayer a master m3u8 with one #EXT-X-STREAM-INF per (resolution,
+        // language) pair; AVPlayer can't read the YT-EXT-AUDIO-CONTENT-ID
+        // discriminator and picks among them at random — we've observed
+        // Polish, then Hindi, on the same video across loads. The shim
+        // intercepts <video>.src, fetches the master, drops every variant
+        // whose audio-content-id isn't en-US.4, and feeds AVPlayer a Blob
+        // URL containing only English-original variants. Must run at
+        // document start, before YouTube's player JS captures references
+        // to the original src setter.
+        if let rewriterURL = Bundle.module.url(forResource: "hls-rewriter", withExtension: "js"),
+           let rewriterSource = try? String(contentsOf: rewriterURL, encoding: .utf8),
+           let rewriter = makePageUserScript(source: rewriterSource, injectionTime: .atDocumentStart, forMainFrameOnly: true) {
+            config.userContentController.addUserScript(rewriter)
+        } else {
+            NSLog("[WebPlayer] hls-rewriter.js not found in bundle — auto-dub stripping disabled")
+        }
         // d-pad focus shim — see UtvFocusHostView for the host-side bridge and
         // docs/tvos-dpad-navigation.md for the design. Injected at document start,
         // every frame, so iframes (when we get to them) inherit it for free.
@@ -129,6 +147,11 @@ extension WebPlayerView {
         let webView = WKWebView(frame: .zero, configuration: config)
         #endif
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        // Surface this WKWebView to Safari's Develop menu (Mac → iOS/tvOS
+        // remote inspector). Required separately from `developerExtrasEnabled`
+        // since iOS/tvOS 16.4. Lets us attach DevTools (network, console,
+        // breakpoints in YT JS) instead of round-tripping through deploy + log.
+        webView.isInspectable = true
 
         context.coordinator.webView = webView
         context.coordinator.maximized = maximized
@@ -161,7 +184,13 @@ extension WebPlayerView {
         func load(videoID: String) {
             currentVideoID = videoID
             guard let webView = webView else { return }
-            var urlString = "https://www.youtube.com/watch?v=\(videoID)"
+            // hl/gl + persist_* ask YouTube to lock the page (and the
+            // Innertube player call) to English/US. On tvOS this also
+            // matters for HLS audio-rendition selection: without these
+            // params YouTube's manifest exposes auto-dub renditions in
+            // multiple languages, and AVPlayer picks one non-deterministically
+            // (we've observed Polish, then Hindi on the same video).
+            var urlString = "https://www.youtube.com/watch?v=\(videoID)&hl=en&persist_hl=1&gl=US&persist_gl=1"
             if startAt > 0 {
                 urlString += "&t=\(Int(startAt))s"
             }

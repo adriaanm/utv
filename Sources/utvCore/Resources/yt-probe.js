@@ -147,6 +147,8 @@
       exists: true,
       duration: v.duration, currentTime: v.currentTime,
       videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+      src: v.src || '',
+      currentSrc: v.currentSrc || '',
       audioTracksLen: (v.audioTracks && v.audioTracks.length) || 0,
       audioTracks: aTracks,
       textTracksLen: (v.textTracks && v.textTracks.length) || 0,
@@ -313,6 +315,101 @@
     };
   }
 
+  // Capture every signal that could plausibly drive YouTube's auto-dub
+  // default-track selection: cookies (especially the PREF cookie's
+  // pipe-separated subfields, which historically hold language / audio
+  // language preferences), local + session storage filtered to language
+  // or audio keywords, navigator language list, and the ytcfg HL/GL/
+  // client values. The 2026-04-27 finding ruled out runtime audio
+  // switching on tvOS HLS-via-AVPlayer, so the only remaining lever is
+  // pre-load preference signaling — this probe is how we find it.
+  var PREF_REGEX = /(lang|hl|audio|dub|track|translation|original|locale|country|gl)/i;
+
+  function parseCookies() {
+    var out = {};
+    var raw = '';
+    try { raw = document.cookie || ''; } catch (e) {}
+    var parts = raw.split(/;\s*/);
+    for (var i = 0; i < parts.length; i++) {
+      var idx = parts[i].indexOf('=');
+      if (idx < 0) continue;
+      var k = parts[i].slice(0, idx);
+      var v = parts[i].slice(idx + 1);
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function parsePref(prefValue) {
+    // PREF cookie is "k1=v1&k2=v2&..." — break it into a sub-map.
+    if (typeof prefValue !== 'string' || !prefValue.length) return null;
+    var out = {};
+    var parts = prefValue.split('&');
+    for (var i = 0; i < parts.length; i++) {
+      var idx = parts[i].indexOf('=');
+      if (idx < 0) { out[parts[i]] = ''; continue; }
+      out[parts[i].slice(0, idx)] = parts[i].slice(idx + 1);
+    }
+    return out;
+  }
+
+  function dumpStorage(store) {
+    var out = {};
+    try {
+      for (var i = 0; i < store.length; i++) {
+        var k = store.key(i);
+        if (!k) continue;
+        if (!PREF_REGEX.test(k)) {
+          var v = store.getItem(k);
+          if (typeof v === 'string' && PREF_REGEX.test(v.slice(0, 200))) {
+            // Key didn't match but value mentions a language / audio
+            // term — keep it (YouTube sometimes nests prefs in opaque
+            // JSON blobs whose key is a hash).
+            out[k] = trim(v, 600);
+          }
+          continue;
+        }
+        out[k] = trim(store.getItem(k) || '', 600);
+      }
+    } catch (e) { out.__error = String(e && e.message || e); }
+    return out;
+  }
+
+  function probePreferences() {
+    var cookies = parseCookies();
+    var prefParsed = parsePref(cookies.PREF || cookies['__Secure-3PSIDPREF'] || '');
+    var ytcfg = window.ytcfg;
+    var ytcfgKeys = ['HL', 'GL', 'INNERTUBE_CONTEXT', 'INNERTUBE_CLIENT_NAME',
+                     'INNERTUBE_CLIENT_VERSION', 'INNERTUBE_CONTEXT_HL',
+                     'INNERTUBE_CONTEXT_GL'];
+    var ytcfgDump = {};
+    if (ytcfg && typeof ytcfg.get === 'function') {
+      for (var i = 0; i < ytcfgKeys.length; i++) {
+        ytcfgDump[ytcfgKeys[i]] = safe(function () { return ytcfg.get(ytcfgKeys[i]); });
+      }
+    }
+    var clientHl = null, clientGl = null;
+    var ctx = ytcfgDump.INNERTUBE_CONTEXT;
+    if (ctx && ctx.ok && ctx.value && ctx.value.client) {
+      clientHl = ctx.value.client.hl;
+      clientGl = ctx.value.client.gl;
+    }
+    return {
+      cookies: cookies,
+      prefParsed: prefParsed,
+      navigator: {
+        language: navigator.language,
+        languages: (navigator.languages || []).slice(0, 8),
+      },
+      documentLang: document.documentElement.lang || '',
+      ytcfg: ytcfgDump,
+      clientHl: clientHl,
+      clientGl: clientGl,
+      localStorage: dumpStorage(window.localStorage),
+      sessionStorage: dumpStorage(window.sessionStorage),
+    };
+  }
+
   function probeSettingsMenu(opts) {
     // Optional probe — only run when caller passes { openMenu: true } and
     // is OK with a brief flash of YouTube's settings UI on screen.
@@ -369,6 +466,7 @@
       qualityApi: probeQualityApi(),
       audioApi: probeAudioApi(),
       captionsApi: probeCaptionsApi(),
+      preferences: probePreferences(),
       settingsMenu: probeSettingsMenu(opts),
     };
   }
@@ -400,6 +498,154 @@
     setTimeout(function () { run({ mode: 'arrive+0' }); }, 500);
     setTimeout(function () { run({ mode: 'arrive+2s' }); }, 2000);
     setTimeout(function () { run({ mode: 'arrive+8s' }); }, 8000);
+    // Extra samples after audio is likely rolling, to catch the post-load
+    // dub-switch the user observed (started original, swapped to Polish).
+    setTimeout(function () { run({ mode: 'arrive+15s' }); }, 15000);
+    setTimeout(function () { run({ mode: 'arrive+30s' }); }, 30000);
+    setTimeout(function () { run({ mode: 'arrive+60s' }); }, 60000);
+    armAudioSwitchWatcher();
+    armAudioPin();
+  }
+
+  // Experimental intervention: try to pin audio to the original-language
+  // track as soon as <video>.audioTracks populates, and slap down any
+  // dub-switch addtrack events. The HLS master YouTube serves on tvOS has
+  // 14 same-resolution variants per video resolution that differ only by
+  // YT-EXT-AUDIO-CONTENT-ID (a vendor extension AVPlayer ignores), so
+  // AVPlayer's variant choice is essentially random — we've seen original,
+  // Polish, and Hindi on the same video across loads. This shim:
+  //   (a) tries setAudioTrack('en-US.4') as soon as the YT player exposes
+  //       it (probably inert on HLS, but cheap to try);
+  //   (b) on every audioTracks 'addtrack', disables anything but the
+  //       first track that was ever seen and re-enables it.
+  // Effects of each step are logged via _utvProbe.run() so we can see
+  // post-hoc whether AVPlayer honored audioTracks[].enabled under HLS.
+  function armAudioPin() {
+    if (window._utvAudioPin) return;
+    window._utvAudioPin = true;
+
+    var ORIGINAL_ID = 'en-US.4';
+    var pinLog = [];
+    function log(tag, data) {
+      pinLog.push({ t: Date.now(), tag: tag, data: data });
+      try {
+        window.webkit && window.webkit.messageHandlers &&
+          window.webkit.messageHandlers.utvProbe.postMessage(
+            JSON.stringify({ pinLog: { tag: tag, data: data, t: Date.now() } })
+          );
+      } catch (e) {}
+    }
+
+    // Try setAudioTrack via the YT player as soon as it appears.
+    var tries = 0;
+    var tryYtSet = setInterval(function () {
+      tries++;
+      var p = document.getElementById('movie_player');
+      if (p && typeof p.setAudioTrack === 'function') {
+        clearInterval(tryYtSet);
+        try {
+          var ok = p.setAudioTrack({ id: ORIGINAL_ID });
+          log('setAudioTrack-id', { ok: ok, after: safe(function () { return p.getAudioTrack(); }) });
+        } catch (e) { log('setAudioTrack-err', String(e && e.message || e)); }
+      } else if (tries > 40) {
+        clearInterval(tryYtSet);
+        log('setAudioTrack-timeout', null);
+      }
+    }, 250);
+
+    // Watch <video>.audioTracks and pin to the first-seen track.
+    var firstSeenId = null;
+    var pollAt = setInterval(function () {
+      var v = document.querySelector('video');
+      if (!v || !v.audioTracks) return;
+      clearInterval(pollAt);
+      log('arm-audioTracks', { len: v.audioTracks.length, ids: snapshotIds(v.audioTracks) });
+
+      function snapshotIds(at) {
+        var out = [];
+        for (var i = 0; i < at.length; i++) {
+          out.push({ i: i, id: at[i].id, lang: at[i].language, en: at[i].enabled });
+        }
+        return out;
+      }
+
+      function pin() {
+        var at = v.audioTracks;
+        if (!at || at.length === 0) return;
+        if (firstSeenId == null) firstSeenId = at[0].id;
+        var changed = false;
+        for (var i = 0; i < at.length; i++) {
+          var t = at[i];
+          var want = (t.id === firstSeenId) || (i === 0 && firstSeenId == null);
+          if (t.enabled !== want) {
+            try { t.enabled = want; changed = true; } catch (e) {}
+          }
+        }
+        if (changed) log('pin-applied', { firstSeenId: firstSeenId, after: snapshotIds(at) });
+      }
+
+      pin();
+      try {
+        v.audioTracks.addEventListener('addtrack', function (e) {
+          log('addtrack', { id: e.track && e.track.id, lang: e.track && e.track.language, all: snapshotIds(v.audioTracks) });
+          pin();
+        });
+        v.audioTracks.addEventListener('removetrack', function (e) {
+          log('removetrack', { id: e.track && e.track.id, all: snapshotIds(v.audioTracks) });
+          // If the original was removed, reset firstSeenId so the next
+          // addtrack becomes the new "pin" target — gives us a chance to
+          // see what AVPlayer pivots to without us fighting it forever.
+          if (e.track && e.track.id === firstSeenId) firstSeenId = null;
+        });
+        v.audioTracks.addEventListener('change', function () {
+          log('change', { all: snapshotIds(v.audioTracks) });
+          pin();
+        });
+      } catch (e) { log('listener-err', String(e && e.message || e)); }
+    }, 200);
+
+    window._utvAudioPin = { log: pinLog };
+  }
+
+  // Fires a probe whenever the AVPlayer-backed <video> changes its src,
+  // adds/removes an audioTrack, or flips the enabled flag on a track. This
+  // is the only way to catch the runtime auto-dub switch the JS API hides
+  // (getAudioTrack() keeps reporting Default/und even after AVPlayer pivots
+  // to a different HLS rendition).
+  function armAudioSwitchWatcher() {
+    if (window._utvAudioWatcher) return;
+    window._utvAudioWatcher = true;
+    var v = document.querySelector('video');
+    if (!v) {
+      setTimeout(function () { window._utvAudioWatcher = false; armAudioSwitchWatcher(); }, 1000);
+      return;
+    }
+    var lastSrc = v.src;
+    var seenChange = false;
+    function fire(reason) {
+      if (seenChange) return;
+      seenChange = true;
+      run({ mode: 'audio-switch:' + reason });
+    }
+    try {
+      v.addEventListener('loadstart', function () {
+        if (v.src !== lastSrc) { lastSrc = v.src; fire('src-changed'); }
+      });
+      v.addEventListener('emptied', function () {
+        if (v.src !== lastSrc) { lastSrc = v.src; fire('emptied-src-changed'); }
+      });
+      if (v.audioTracks) {
+        v.audioTracks.addEventListener('addtrack', function () { fire('addtrack'); });
+        v.audioTracks.addEventListener('removetrack', function () { fire('removetrack'); });
+        v.audioTracks.addEventListener('change', function () { fire('audiotracks-change'); });
+      }
+    } catch (e) {}
+    var pollCount = 0;
+    var poll = setInterval(function () {
+      pollCount++;
+      if (pollCount > 60 || seenChange) { clearInterval(poll); return; }
+      if (v.src !== lastSrc) { lastSrc = v.src; fire('poll-src-changed'); clearInterval(poll); }
+    }, 1000);
   }
 
   if (document.readyState === 'complete' || document.readyState === 'interactive') {
