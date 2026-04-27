@@ -1,8 +1,21 @@
 # tvOS native AVPlayer port
 
-**Status:** planning. Direction confirmed 2026-04-27 — option A from the architecture
-discussion: headless WKWebView extracts the manifest, native `AVPlayerViewController`
-renders. Browse path stays on WKWebView.
+**Status:** implemented 2026-04-27 (untested on device). All six files
+listed under [File layout](#file-layout) exist; `FullScreenPlayer` on tvOS
+now pushes `NativePlayerView` instead of `WebPlayerView`.
+
+The hardest blocker turned out to be captions: watch-page
+`captionTracks[].baseUrl` is gated by an `exp=xpe` experiment that returns
+empty bodies for every `fmt=`. Resolved by additionally calling
+`/youtubei/v1/player` with the `ANDROID_VR` client and forwarding
+`VISITOR_DATA` from the watch page — that surface returns clean caption
+URLs. See `YTManifestExtractor.fetchInnerTubeCaptionTracks`.
+
+**Original direction (kept for context):** option A from the architecture
+discussion — headless WKWebView extracts the manifest, native
+`AVPlayerViewController` renders. The HLS extraction turned out not to
+need the WKWebView (direct `URLSession` works); the WebView fallback
+remains designed in. Browse path stays on WKWebView.
 
 **Why:** the embedded WKWebView player on tvOS has structural limits we can't paper
 over indefinitely:
@@ -153,6 +166,19 @@ Source: `playerResponse.captions.playerCaptionsTracklistRenderer.captionTracks[]
 - `name.simpleText` — display label.
 - `languageCode` — BCP-47.
 
+**The watch-page caption URLs don't actually work.** They carry an
+`exp=xpe` experiment param (signed via `sparams=...,exp,...`) that makes
+YouTube return HTTP 200 with an empty body for every `fmt=`. We work
+around this by re-fetching `playerResponse` via the InnerTube
+`/youtubei/v1/player` endpoint with the `ANDROID_VR` client (and the
+`VISITOR_DATA` from the watch page so we don't trip
+"confirm you're not a bot"). The same caption tracks come back with
+`exp=xpe` absent and the URLs return real WebVTT.
+
+`hlsManifestUrl` still has to come from the watch page — InnerTube's
+ANDROID_VR/TVHTML5 clients only emit DASH adaptive formats. So extraction
+is two HTTP calls now: watch-page for HLS, ANDROID_VR for captions.
+
 `AVAssetResourceLoaderDelegate` integration:
 
 ```
@@ -249,17 +275,30 @@ we'd need to proxy through a local HTTP server instead of the resource loader.
   can we preserve them through our converter? Probably yes; matters for
   "lyric-style" karaoke captions that some channels use.
 
-## Implementation order
+## Implementation status
 
-1. Validate preconditions 1–3 (half a day).
-2. `YTPlayerResponse.swift` + `YTManifestExtractor.swift` — get to a point where
-   we can print a `YTPlayback` from a videoID. (Half a day.)
-3. `YTAssetResourceLoader.swift` + `YTHLSMaster.swift` + `NativePlayerView.swift`
-   — first playback with audio language pinned, no CC, no chapters. (One day.)
-4. `YTTimedTextLoader.swift` + wire CC into the loader. (Half a day.)
-5. `YTChapterMetadata.swift` + wire into AVPlayerItem. (A few hours.)
-6. Integrate into the tvOS browse → play flow; retire `hls-rewriter.js` from the
-   default path. (A few hours.)
-7. Edge-case handling (live, premieres, expiration). (Half a day.)
+Done:
 
-Total estimate: 3 days of focused work.
+1. `YTPlayerResponse.swift` + `YTManifestExtractor.swift` — extracts a
+   `YTPlayback` from a videoID. Two-call flow: watch page (HLS, visitorData)
+   + ANDROID_VR InnerTube (captions).
+2. `YTHLSMaster.swift` — drops dub variants, injects `EXT-X-MEDIA:SUBTITLES`.
+3. `YTTimedTextLoader.swift` — fetches `?fmt=vtt`, falls back to a one-line
+   `WEBVTT\n\n` for empty tracks.
+4. `YTAssetResourceLoader.swift` — handles `utv://master`, `utv://subs/<id>/<lang>.m3u8`,
+   `utv://subs/<id>/<lang>.vtt`.
+5. `YTChapterMetadata.swift` — `YTPlayback.Chapter[]` →
+   `[AVNavigationMarkersGroup]`. Gated to non-macOS platforms.
+6. `NativePlayerView.swift` — `UIViewControllerRepresentable` wrapping
+   `AVPlayerViewController`. Periodic time observer reports back via the
+   existing `onPositionUpdate` callback.
+7. Wired into `FullScreenPlayer` on tvOS — replaces the prior `WebPlayerView`.
+
+Not done — deferred until on-device testing surfaces what's needed:
+
+- WKWebView fallback in the extractor (PoToken plan B).
+- "Open in WebView" diagnostic toggle for cases where AVPlayer can't make
+  sense of the master (would also restore live/member playback).
+- URL re-extraction on `expire=` rotation. Right now a 6h+ pause will
+  surface as a 403 from googlevideo and the player dies; mitigation is to
+  detect the failure in the playback failed callback and restart extraction.

@@ -1135,14 +1135,13 @@ private struct SearchView: View {
 private struct FullScreenPlayer: View {
     let videoID: String
     let startAt: Double
-    // When non-nil, JS position reports persist back to SwiftData like macOS.
+    // When non-nil, position reports persist back to SwiftData like macOS.
     // Test-video link passes nil and stays read-only.
     let video: Video?
 
     var body: some View {
-        WebPlayerView(
+        NativePlayerView(
             videoID: videoID,
-            maximized: true,
             startAt: startAt,
             onPositionUpdate: video.map { v in
                 { position, duration in
