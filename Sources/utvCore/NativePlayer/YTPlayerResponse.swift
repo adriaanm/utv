@@ -145,15 +145,27 @@ struct YTPlayback {
 }
 
 extension YTPlayback {
-    init?(from response: YTPlayerResponse) {
+    // `overrideCaptions` lets the extractor swap in caption tracks from a
+    // different InnerTube response. Watch-page captionTracks have working
+    // metadata but URLs that return empty bodies (gated by `exp=xpe`); the
+    // ANDROID_VR client returns clean URLs for the same set of tracks. When
+    // override is empty, we fall back to the watch-page list — the result
+    // still encodes the available languages even if cue data won't load.
+    init?(from response: YTPlayerResponse,
+          overrideCaptions: [YTPlayback.CaptionTrack] = []) {
         guard let details = response.videoDetails,
               let manifestString = response.streamingData?.hlsManifestUrl,
               let masterURL = URL(string: manifestString)
         else { return nil }
 
         let duration = (details.lengthSeconds.flatMap(Double.init)) ?? 0
-        let captions = (response.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [])
-            .compactMap(YTPlayback.CaptionTrack.init(from:))
+        let captions: [YTPlayback.CaptionTrack]
+        if !overrideCaptions.isEmpty {
+            captions = overrideCaptions
+        } else {
+            captions = (response.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [])
+                .compactMap(YTPlayback.CaptionTrack.init(from:))
+        }
 
         // Chapter markers: walk the renderer chain, find the
         // DESCRIPTION_CHAPTERS entry. End times come from the next chapter's
