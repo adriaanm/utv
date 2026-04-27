@@ -608,7 +608,8 @@
     }
     items.unshift({ label: 'Now playing: ' + (currentLabel || 'unknown'), value: null });
 
-    showPicker(items, function (q) {
+    showPicker(items, function (item) {
+      var q = item && item.value;
       if (!q) return;
       try {
         if (p.setPlaybackQualityRange) p.setPlaybackQualityRange(q, q);
@@ -675,7 +676,7 @@
         'text-align:left', 'cursor:pointer',
       ].join(';');
       b.addEventListener('click', function () {
-        try { onPick(item.value); } catch (e) {}
+        try { onPick(item); } catch (e) {}
         closePicker();
       });
       modal.appendChild(b);
