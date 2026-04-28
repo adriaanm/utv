@@ -280,13 +280,23 @@ extension WebPlayerView {
             NSLog("[WebPlayer] didFinish %@", webView.url?.absoluteString ?? "(nil)")
             disableAutoplayNext(webView)
             if maximized {
-                injectMaximizeCSS(webView)
                 injectPositionTracker(webView)
                 if startAt > 0 {
                     seekTo(startAt, in: webView)
                 }
                 #if os(tvOS)
+                // Force-play first; once playback is rolling the maximize CSS
+                // doesn't re-trigger AVPlayer. Maximizing too early correlated
+                // with YT/AVPlayer reloading the manifest mid-startup and the
+                // <video> ending up paused at t≈16.6 (observed 2026-04-28).
                 forcePlay(webView)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak webView] in
+                    guard let webView else { return }
+                    NSLog("[WebPlayer] deferred maximize CSS")
+                    self.injectMaximizeCSS(webView)
+                }
+                #else
+                injectMaximizeCSS(webView)
                 #endif
             }
         }
@@ -502,13 +512,19 @@ extension WebPlayerView {
 
             webView.evaluateJavaScript(js)
 
-            // Re-inject after YouTube's SPA hydration
+            #if os(macOS)
+            // Re-inject after YouTube's SPA hydration. tvOS skips these:
+            // the second maximize re-trigger (+5s) coincided with AVPlayer
+            // pausing mid-startup (observed 2026-04-28). On tvOS we instead
+            // defer the *first* injection by 2s in didFinish, after the
+            // forcePlay watchdog has had a chance to start playback.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak webView] in
                 webView?.evaluateJavaScript(js)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak webView] in
                 webView?.evaluateJavaScript(js)
             }
+            #endif
         }
     }
 }
