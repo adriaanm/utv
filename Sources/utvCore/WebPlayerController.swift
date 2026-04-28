@@ -86,8 +86,10 @@ final class WebPlayerController: ObservableObject {
                     NSLog("[Player] adState eval error: %@", String(describing: error))
                 }
                 let dict = result as? [String: Any]
-                let isAd = (dict?["isAd"] as? Bool) ?? false
-                let rem = (dict?["remaining"] as? Double) ?? 0
+                // JS booleans come back as NSNumber; `as? Bool` returns nil for
+                // 0/1, silently masking ad detection. Go through NSNumber.
+                let isAd = (dict?["isAd"] as? NSNumber)?.boolValue ?? false
+                let rem = (dict?["remaining"] as? NSNumber)?.doubleValue ?? 0
                 NSLog("[Player] adState isAd=%@ rem=%.1f raw=%@",
                       isAd ? "true" : "false", rem,
                       dict.map { String(describing: $0) } ?? "nil")
