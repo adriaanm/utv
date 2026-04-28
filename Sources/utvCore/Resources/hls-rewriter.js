@@ -91,6 +91,22 @@
       })
       .then(function (text) {
         var res = rewriteMaster(text);
+        // If there's nothing to strip, hand AVPlayer the original URL.
+        // Wrapping a no-op pass in a blob: causes WebKit on tvOS to reject
+        // play() with NotSupportedError — observed 2026-04-28: every
+        // attempt rejected, dur stayed null, t stayed 0. Only pay the
+        // blob path's cost when we're actually dropping variants.
+        if (res.stats.dropped === 0) {
+          postProbe({ hlsRewrite: {
+            orig: originalUrl.slice(0, 200),
+            passthrough: true,
+            inBytes: text.length,
+            kept: res.stats.kept,
+            dropped: 0,
+          } });
+          origSet.call(elem, originalUrl);
+          return;
+        }
         var blob = new Blob([res.text], { type: 'application/vnd.apple.mpegurl' });
         var blobUrl = URL.createObjectURL(blob);
         postProbe({ hlsRewrite: {
