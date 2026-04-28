@@ -29,12 +29,38 @@
       t: 0,
       dur: 0,
       srcTail: '',
-      paused: null
+      paused: null,
+      // <video> low-level state for diagnosing "playing but frozen" cases
+      // where paused=false + currentTime not advancing. readyState 0..4
+      // (HAVE_NOTHING..HAVE_ENOUGH_DATA), networkState 0..3
+      // (NETWORK_EMPTY/IDLE/LOADING/NO_SOURCE), MediaError.code if any,
+      // buffered ranges as [[start,end],...].
+      ready: null,
+      net: null,
+      err: null,
+      buf: null
     };
     try { if (mp && typeof mp.getAdState === 'function') s.adApi = mp.getAdState(); } catch(_) {}
     try { if (mp && typeof mp.getAdDurationRemaining === 'function') s.adRem = mp.getAdDurationRemaining(); } catch(_) {}
     try { s.adClass = !!(mp && mp.classList && mp.classList.contains('ad-showing')); } catch(_) {}
-    try { if (v) { s.t = v.currentTime; s.dur = v.duration; s.paused = v.paused; s.srcTail = (v.src || v.currentSrc || '').slice(-32); } } catch(_) {}
+    try {
+      if (v) {
+        s.t = v.currentTime;
+        s.dur = v.duration;
+        s.paused = v.paused;
+        s.srcTail = (v.src || v.currentSrc || '').slice(-32);
+        s.ready = v.readyState;
+        s.net = v.networkState;
+        s.err = v.error ? { code: v.error.code, msg: (v.error.message || '').slice(0, 120) } : null;
+        var ranges = [];
+        if (v.buffered) {
+          for (var i = 0; i < v.buffered.length; i++) {
+            ranges.push([v.buffered.start(i), v.buffered.end(i)]);
+          }
+        }
+        s.buf = ranges;
+      }
+    } catch(_) {}
     return s;
   }
 
