@@ -20,16 +20,19 @@ struct WebPlayerView: UIViewRepresentable {
     var startAt: Double = 0
     var onPositionUpdate: ((Double, Double) -> Void)?
     var controller: WebPlayerController? = nil
+    var onLongPress: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> UtvFocusHostView {
         let host = UtvFocusHostView()
         let webView = makeWebView(context: context)
         host.attach(webView)
         controller?.webView = webView
+        host.onLongPress = onLongPress
         return host
     }
 
     func updateUIView(_ host: UtvFocusHostView, context: Context) {
+        host.onLongPress = onLongPress
         if let webView = host.webView {
             updateWebView(webView, context: context)
         }

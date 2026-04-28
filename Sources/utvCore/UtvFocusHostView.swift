@@ -19,6 +19,11 @@ import WebKit
 final class UtvFocusHostView: UIView {
     private(set) weak var webView: WKWebView?
 
+    // When set, long-press select fires this callback instead of the
+    // JS-side _utvFocus.longPress() handler. Used to summon the native
+    // SwiftUI overlay sitting above the WebView.
+    var onLongPress: (() -> Void)?
+
     override var canBecomeFocused: Bool { true }
     override var preferredFocusEnvironments: [UIFocusEnvironment] { [self] }
 
@@ -154,7 +159,11 @@ final class UtvFocusHostView: UIView {
 
     private func fireLongPress() {
         selectLongFired = true
-        webView?.evaluateJavaScript("window._utvFocus && window._utvFocus.longPress()")
+        if let onLongPress {
+            onLongPress()
+        } else {
+            webView?.evaluateJavaScript("window._utvFocus && window._utvFocus.longPress()")
+        }
     }
 
     private func endSelect() {

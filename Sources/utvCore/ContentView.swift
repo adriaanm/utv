@@ -1139,20 +1139,32 @@ private struct FullScreenPlayer: View {
     // Test-video link passes nil and stays read-only.
     let video: Video?
 
+    @StateObject private var controller = WebPlayerController()
+    @State private var overlayVisible = false
+
     var body: some View {
-        WebPlayerView(
-            videoID: videoID,
-            maximized: true,
-            startAt: startAt,
-            onPositionUpdate: video.map { v in
-                { position, duration in
-                    v.lastPosition = position
-                    v.duration = duration
-                    v.watchPercentage = min(Int(position / duration * 100), 100)
-                    v.watchedAt = .now
-                }
+        ZStack {
+            WebPlayerView(
+                videoID: videoID,
+                maximized: true,
+                startAt: startAt,
+                onPositionUpdate: video.map { v in
+                    { position, duration in
+                        v.lastPosition = position
+                        v.duration = duration
+                        v.watchPercentage = min(Int(position / duration * 100), 100)
+                        v.watchedAt = .now
+                    }
+                },
+                controller: controller,
+                onLongPress: { overlayVisible.toggle() }
+            )
+
+            if overlayVisible {
+                PlayerOverlay(controller: controller, isVisible: $overlayVisible)
+                    .transition(.opacity)
             }
-        )
+        }
         .ignoresSafeArea()
         .toolbar(.hidden, for: .navigationBar)
     }
