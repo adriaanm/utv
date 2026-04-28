@@ -1,0 +1,95 @@
+#if os(tvOS)
+import Foundation
+import WebKit
+
+// SwiftUI-side handle on the WKWebView player. Hand one of these to
+// WebPlayerView via the controller: parameter; the view binds its
+// internal WKWebView into webView once created. Methods evaluate JS
+// against #movie_player so seeks queue past pre-roll ads.
+//
+// All methods are no-ops if the WebView hasn't been created yet
+// (early-frame SwiftUI calls before makeUIView).
+@MainActor
+final class WebPlayerController: ObservableObject {
+    weak var webView: WKWebView?
+
+    func play() {
+        eval("""
+            (function(){
+              var v = document.querySelector('video');
+              if (!v) return;
+              if (v.paused || v.ended) {
+                var p = v.play();
+                if (p && p.catch) p.catch(function(){
+                  var mp = document.getElementById('movie_player');
+                  if (mp && mp.playVideo) mp.playVideo();
+                });
+              }
+            })();
+        """)
+    }
+
+    func pause() {
+        eval("document.querySelector('video')?.pause()")
+    }
+
+    func seekBy(_ delta: Double) {
+        eval("""
+            (function(){
+              var mp = document.getElementById('movie_player');
+              if (mp && typeof mp.seekBy === 'function') { mp.seekBy(\(delta)); return; }
+              if (mp && typeof mp.getCurrentTime === 'function' && typeof mp.seekTo === 'function') {
+                mp.seekTo(mp.getCurrentTime() + (\(delta)), true); return;
+              }
+              var v = document.querySelector('video');
+              if (v) v.currentTime = (v.currentTime || 0) + (\(delta));
+            })();
+        """)
+    }
+
+    func seekTo(_ time: Double) {
+        eval("""
+            (function(){
+              var mp = document.getElementById('movie_player');
+              if (mp && typeof mp.seekTo === 'function') { mp.seekTo(\(time), true); return; }
+              var v = document.querySelector('video');
+              if (v) v.currentTime = \(time);
+            })();
+        """)
+    }
+
+    // Reads the current ad state from the YT player API. Returns
+    // (isAd, remainingSeconds). Both fields are zero/false if the
+    // player isn't ready or no ad is playing.
+    func adState() async -> (isAd: Bool, remaining: Double) {
+        let js = """
+            (function(){
+              var mp = document.getElementById('movie_player');
+              var ad = false, rem = 0;
+              try { if (mp && typeof mp.getAdState === 'function') ad = mp.getAdState() === 1; } catch(_) {}
+              if (!ad) {
+                try { ad = mp && mp.classList && mp.classList.contains('ad-showing'); } catch(_) {}
+              }
+              try { if (mp && typeof mp.getAdDurationRemaining === 'function') rem = mp.getAdDurationRemaining(); } catch(_) {}
+              return { isAd: !!ad, remaining: +rem || 0 };
+            })();
+        """
+        return await withCheckedContinuation { cont in
+            guard let webView else {
+                cont.resume(returning: (false, 0))
+                return
+            }
+            webView.evaluateJavaScript(js) { result, _ in
+                let dict = result as? [String: Any]
+                let isAd = (dict?["isAd"] as? Bool) ?? false
+                let rem = (dict?["remaining"] as? Double) ?? 0
+                cont.resume(returning: (isAd, rem))
+            }
+        }
+    }
+
+    private func eval(_ js: String) {
+        webView?.evaluateJavaScript(js)
+    }
+}
+#endif

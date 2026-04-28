@@ -19,10 +19,13 @@ struct WebPlayerView: UIViewRepresentable {
     var maximized: Bool = false
     var startAt: Double = 0
     var onPositionUpdate: ((Double, Double) -> Void)?
+    var controller: WebPlayerController? = nil
 
     func makeUIView(context: Context) -> UtvFocusHostView {
         let host = UtvFocusHostView()
-        host.attach(makeWebView(context: context))
+        let webView = makeWebView(context: context)
+        host.attach(webView)
+        controller?.webView = webView
         return host
     }
 
