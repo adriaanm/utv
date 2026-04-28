@@ -1,4 +1,4 @@
-// utv tvOS: HLS master-playlist rewriter — strip auto-dub variants.
+// utv tvOS: HLS master-playlist diagnostic shim.
 //
 // Background. On tvOS WebKit (no MSE), YouTube falls back to direct HLS:
 // it sets `<video>.src` to a master m3u8 URL on manifest.googlevideo.com.
@@ -9,16 +9,16 @@
 // AVPlayer therefore picks among them essentially at random — observed
 // playback in Polish, then Hindi, on the same video across loads.
 //
-// Approach. Override the HTMLMediaElement `src` setter. When YouTube sets
-// it to a googlevideo manifest URL, fetch the m3u8 ourselves (CORS allows
-// the youtube.com origin), drop every #EXT-X-STREAM-INF that carries a
-// YT-EXT-AUDIO-CONTENT-ID other than en-US.4, wrap the result in a Blob,
-// and hand AVPlayer the blob URL. AVPlayer then sees one variant per
-// resolution — no auto-dub renditions to pick from.
+// Status (2026-04-28). The blob: rewrite path is broken on tvOS WebKit:
+// v.play() rejects with NotSupportedError for both dropped===0 and
+// dropped===54. So this shim is currently passthrough-only — it observes
+// what WOULD be dropped but doesn't modify what AVPlayer sees. Audio
+// language is currently whatever YouTube picks. Next step: replace blob:
+// with a custom WKURLSchemeHandler so the Swift side serves the rewritten
+// manifest under e.g. utv:// and AVPlayer never sees a blob: URL.
 //
 // Logging. Posts a {hlsRewrite: ...} message via webkit.messageHandlers.utvProbe
-// on every swap so we can see (in `just probe-grep`) what got dropped.
-// See docs/tvos-yt-api-probe.md for the broader investigation.
+// for every observed master fetch. See docs/tvos-yt-api-probe.md.
 
 (function () {
   if (window._utvHlsRewriter) return;
@@ -83,49 +83,27 @@
   var origSet = desc.set;
   var origGet = desc.get;
 
-  function applyBlob(elem, originalUrl) {
+  // Diagnostic-only: fetch the master playlist out-of-band so we can log
+  // how many auto-dub variants WOULD be stripped, without ever modifying
+  // what AVPlayer sees. The blob: path is unplayable on tvOS WebKit
+  // (observed 2026-04-28 for both dropped===0 and dropped===54: v.play()
+  // rejects with NotSupportedError, dur stays null, currentTime stays 0).
+  // Once we have a non-blob rewrite path, this can re-enter playback.
+  function diagnose(originalUrl) {
     fetch(originalUrl, { credentials: 'include' })
-      .then(function (r) {
-        if (!r.ok) throw new Error('master fetch ' + r.status);
-        return r.text();
-      })
+      .then(function (r) { return r.ok ? r.text() : Promise.reject(new Error('master fetch ' + r.status)); })
       .then(function (text) {
         var res = rewriteMaster(text);
-        // If there's nothing to strip, hand AVPlayer the original URL.
-        // Wrapping a no-op pass in a blob: causes WebKit on tvOS to reject
-        // play() with NotSupportedError — observed 2026-04-28: every
-        // attempt rejected, dur stayed null, t stayed 0. Only pay the
-        // blob path's cost when we're actually dropping variants.
-        if (res.stats.dropped === 0) {
-          postProbe({ hlsRewrite: {
-            orig: originalUrl.slice(0, 200),
-            passthrough: true,
-            inBytes: text.length,
-            kept: res.stats.kept,
-            dropped: 0,
-          } });
-          origSet.call(elem, originalUrl);
-          return;
-        }
-        var blob = new Blob([res.text], { type: 'application/vnd.apple.mpegurl' });
-        var blobUrl = URL.createObjectURL(blob);
         postProbe({ hlsRewrite: {
           orig: originalUrl.slice(0, 200),
-          blob: blobUrl,
+          passthrough: true,
           inBytes: text.length,
-          outBytes: res.text.length,
           kept: res.stats.kept,
-          dropped: res.stats.dropped,
+          wouldDrop: res.stats.dropped,
         } });
-        origSet.call(elem, blobUrl);
       })
       .catch(function (e) {
         postProbe({ hlsRewriteErr: String(e && e.message || e) });
-        // Fall back to the original URL — better dubbed audio than no
-        // playback. Mark the elem so we don't re-enter on the original
-        // URL repeatedly.
-        elem.__utvRewriteFailed = true;
-        origSet.call(elem, originalUrl);
       });
   }
 
@@ -134,24 +112,16 @@
     enumerable: desc.enumerable,
     get: function () { return origGet.call(this); },
     set: function (value) {
-      if (!shouldRewrite(value) || this.__utvRewriteFailed) {
-        return origSet.call(this, value);
-      }
-      // Park the element on an empty src while we fetch + rewrite. AVPlayer
-      // tears down its load when src is set to '', so by the time the blob
-      // URL lands the element is in a clean state.
-      origSet.call(this, '');
-      applyBlob(this, value);
+      if (shouldRewrite(value)) diagnose(value);
+      return origSet.call(this, value);
     },
   });
 
   // Belt and suspenders: trap setAttribute('src', ...) too.
   var origSetAttr = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function (name, value) {
-    if (this instanceof HTMLMediaElement && /^src$/i.test(name) && shouldRewrite(value) && !this.__utvRewriteFailed) {
-      origSetAttr.call(this, 'src', '');
-      applyBlob(this, value);
-      return;
+    if (this instanceof HTMLMediaElement && /^src$/i.test(name) && shouldRewrite(value)) {
+      diagnose(value);
     }
     return origSetAttr.apply(this, arguments);
   };
