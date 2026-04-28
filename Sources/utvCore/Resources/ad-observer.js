@@ -109,4 +109,25 @@
   setInterval(tick, 1000);
   // Initial snapshot on load so we have a baseline even before any change.
   setTimeout(function() { post('INIT', snapshot()); lastHeartbeat = Date.now(); }, 1500);
+
+  // Attach lifecycle listeners on the <video> as soon as it appears. AVPlayer
+  // will fire stalled/waiting/error/canplay/playing even when currentTime
+  // isn't advancing, which lets us tell "AVPlayer never got past metadata"
+  // from "AVPlayer is decoding fine but the playhead won't move."
+  var EVENTS = ['loadstart','loadedmetadata','loadeddata','canplay',
+                'canplaythrough','play','playing','pause','waiting','stalled',
+                'suspend','abort','emptied','error','ended','progress'];
+  var attached = new WeakSet();
+  function attach(v) {
+    if (!v || attached.has(v)) return;
+    attached.add(v);
+    EVENTS.forEach(function(name) {
+      v.addEventListener(name, function() { post('EVT_' + name, snapshot()); });
+    });
+    post('EVT_attach', snapshot());
+  }
+  setInterval(function() {
+    var v = document.querySelector('video');
+    if (v) attach(v);
+  }, 500);
 })();
