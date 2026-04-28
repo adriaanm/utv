@@ -34,6 +34,7 @@ final class WebPlayerController: ObservableObject {
     }
 
     func seekBy(_ delta: Double) {
+        NSLog("[Player] seekBy %.1f", delta)
         eval("""
             (function(){
               var mp = document.getElementById('movie_player');
@@ -76,13 +77,20 @@ final class WebPlayerController: ObservableObject {
         """
         return await withCheckedContinuation { cont in
             guard let webView else {
+                NSLog("[Player] adState webView=nil")
                 cont.resume(returning: (false, 0))
                 return
             }
-            webView.evaluateJavaScript(js) { result, _ in
+            webView.evaluateJavaScript(js) { result, error in
+                if let error {
+                    NSLog("[Player] adState eval error: %@", String(describing: error))
+                }
                 let dict = result as? [String: Any]
                 let isAd = (dict?["isAd"] as? Bool) ?? false
                 let rem = (dict?["remaining"] as? Double) ?? 0
+                NSLog("[Player] adState isAd=%@ rem=%.1f raw=%@",
+                      isAd ? "true" : "false", rem,
+                      dict.map { String(describing: $0) } ?? "nil")
                 cont.resume(returning: (isAd, rem))
             }
         }

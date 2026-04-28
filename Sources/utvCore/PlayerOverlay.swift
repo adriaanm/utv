@@ -45,12 +45,17 @@ struct PlayerOverlay: View {
             endPoint: .bottom
         ).allowsHitTesting(false))
         .onAppear {
+            NSLog("[Overlay] appear")
             skipFocused = true
             Task { await refreshAdState() }
             scheduleDismiss()
         }
         .onDisappear {
+            NSLog("[Overlay] dismiss")
             dismissWorkItem?.cancel()
+        }
+        .onChange(of: skipFocused) { _, focused in
+            NSLog("[Overlay] skip focused=%@", focused ? "true" : "false")
         }
     }
 
@@ -63,6 +68,8 @@ struct PlayerOverlay: View {
     }
 
     private func skip() {
+        NSLog("[Overlay] skip pressed isAd=%@ rem=%.1f",
+              isAd ? "true" : "false", adRemaining)
         if isAd {
             // +0.5s padding past the ad so the player has stable footing on
             // the main video before the next interaction.

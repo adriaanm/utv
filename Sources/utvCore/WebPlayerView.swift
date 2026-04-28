@@ -67,6 +67,10 @@ extension WebPlayerView {
         // docs/tvos-yt-api-probe.md — payloads land here and are NSLogged
         // chunked so they show up in `just iterate-tv` console output.
         config.userContentController.add(context.coordinator, name: "utvProbe")
+        // Ad observer (Resources/ad-observer.js) — posts on every ad-state
+        // transition + 30s heartbeat. NSLogged as [AdObserve] for
+        // correlation against [Overlay]/[Player] timestamps.
+        config.userContentController.add(context.coordinator, name: "utvAdObserve")
         #endif
 
         // Disable autoplay-next: set YouTube's preference before page loads
@@ -120,6 +124,15 @@ extension WebPlayerView {
             config.userContentController.addUserScript(probe)
         } else {
             NSLog("[WebPlayer] yt-probe.js not found in bundle — YT API probe disabled")
+        }
+        // Ad-state observer — see Resources/ad-observer.js. Document end so
+        // #movie_player exists; falls through gracefully if not.
+        if let observerURL = Bundle.module.url(forResource: "ad-observer", withExtension: "js"),
+           let observerSource = try? String(contentsOf: observerURL, encoding: .utf8),
+           let observer = makePageUserScript(source: observerSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true) {
+            config.userContentController.addUserScript(observer)
+        } else {
+            NSLog("[WebPlayer] ad-observer.js not found in bundle")
         }
         #endif
 
@@ -224,6 +237,12 @@ extension WebPlayerView {
             #if os(tvOS)
             if message.name == "utvProbe" {
                 if let json = message.body as? String { logProbe(json) }
+                return
+            }
+            if message.name == "utvAdObserve" {
+                if let json = message.body as? String {
+                    NSLog("[AdObserve] %@", json)
+                }
                 return
             }
             #endif

@@ -27,6 +27,13 @@ final class UtvFocusHostView: UIView {
     override var canBecomeFocused: Bool { true }
     override var preferredFocusEnvironments: [UIFocusEnvironment] { [self] }
 
+    override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+        let nextName = context.nextFocusedItem.map { String(describing: type(of: $0)) } ?? "nil"
+        let prevName = context.previouslyFocusedItem.map { String(describing: type(of: $0)) } ?? "nil"
+        let selfHas = (context.nextFocusedItem as? UIView) === self
+        NSLog("[Focus] didUpdate self=%@ prev=%@ next=%@", selfHas ? "yes" : "no", prevName, nextName)
+    }
+
     private var horizontalDirection: String?
     private var horizontalHoldTimer: Timer?
     private var horizontalScrubTimer: Timer?
@@ -159,6 +166,7 @@ final class UtvFocusHostView: UIView {
 
     private func fireLongPress() {
         selectLongFired = true
+        NSLog("[Focus] longPress callback=%@", onLongPress == nil ? "nil" : "set")
         if let onLongPress {
             onLongPress()
         } else {
@@ -171,6 +179,7 @@ final class UtvFocusHostView: UIView {
         selectLongPressTimer = nil
         let longFired = selectLongFired
         selectLongFired = false
+        NSLog("[Focus] select long=%@", longFired ? "true" : "false")
         if !longFired { activate() }
     }
 
