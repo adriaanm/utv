@@ -285,6 +285,9 @@ extension WebPlayerView {
                 if startAt > 0 {
                     seekTo(startAt, in: webView)
                 }
+                #if os(tvOS)
+                forcePlay(webView)
+                #endif
             }
         }
 
@@ -344,6 +347,50 @@ extension WebPlayerView {
             """
             webView.evaluateJavaScript(js)
         }
+
+        #if os(tvOS)
+        // tvOS WKWebView doesn't autoplay even with mediaTypesRequiringUserActionForPlayback=[].
+        // YouTube's player JS sets up the <video> blob src but never calls play() on its own
+        // here — likely because the page never sees a user gesture. Poll until #movie_player
+        // is ready, then nudge it via the API; fall back to <video>.play() if that's all
+        // that's available. NSLogged so we can correlate against [AdObserve] heartbeats.
+        private func forcePlay(_ webView: WKWebView) {
+            let js = """
+            (function() {
+                if (window._utvForcePlay) return;
+                window._utvForcePlay = true;
+                var attempts = 0;
+                function tag(s) {
+                    try {
+                        window.webkit.messageHandlers.utvAdObserve.postMessage(
+                            JSON.stringify({tag: 'FORCE_PLAY', snap: {ts: Date.now(), note: s, attempt: attempts}}));
+                    } catch(_) {}
+                }
+                function tryPlay() {
+                    attempts++;
+                    if (attempts > 40) { tag('giveup'); return; }
+                    var mp = document.getElementById('movie_player');
+                    var v = document.querySelector('video');
+                    if (mp && typeof mp.playVideo === 'function') {
+                        try { mp.playVideo(); tag('mp.playVideo'); } catch(e) { tag('mp.playVideo throw ' + e); }
+                    }
+                    if (v && (v.paused || v.ended)) {
+                        try {
+                            var p = v.play();
+                            if (p && p.then) p.then(function(){ tag('v.play ok'); })
+                                              .catch(function(e){ tag('v.play reject ' + (e && e.name)); });
+                            else tag('v.play sync');
+                        } catch(e) { tag('v.play throw ' + e); }
+                    }
+                    if (v && !v.paused && v.currentTime > 0) { tag('playing'); return; }
+                    setTimeout(tryPlay, 500);
+                }
+                setTimeout(tryPlay, 500);
+            })();
+            """
+            webView.evaluateJavaScript(js)
+        }
+        #endif
 
         private func seekTo(_ seconds: Double, in webView: WKWebView) {
             // Use #movie_player.seekTo so an ongoing ad doesn't get scrubbed
