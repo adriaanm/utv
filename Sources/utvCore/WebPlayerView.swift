@@ -111,20 +111,21 @@ extension WebPlayerView {
             NSLog("[MSE Probe] installed (page + isolated world fetch probes)")
         }
 
-        // MSE observer + capture (phases 1-2 of docs/mse-shim.md). Gated by
-        // UserDefaults `utv.mseShim` so the macOS Debug menu can flip it for
-        // A/B testing. No-op on tvOS — there's no real MediaSource to wrap.
-        // Bytes ride through the utvMSE message channel (CSP blocks fetch()
-        // to custom schemes from a YouTube page) and land on disk via
-        // MSECaptureSink — see Sources/utvCore/MSECaptureSchemeHandler.swift.
-        if UserDefaults.standard.bool(forKey: "utv.mseShim"),
+        // MSE observer + bridge (phases 1-3 of docs/mse-shim.md). Gated by
+        // UserDefaults `utv.mseShim`; routing mode (`utv.mseBridge`) selects
+        // between capture-to-disk, live AVPlayer, or both. No-op on tvOS —
+        // there's no real MediaSource to wrap. Bytes ride through the utvMSE
+        // message channel (CSP blocks fetch() to custom schemes from a
+        // YouTube page).
+        let bridge = MSEBridgeMode.current
+        if bridge != .off,
            let observerURL = utvResource("mse-observer", withExtension: "js"),
            let observerSource = try? String(contentsOf: observerURL, encoding: .utf8),
            let observer = makePageUserScript(source: observerSource, injectionTime: .atDocumentStart, forMainFrameOnly: false) {
             config.userContentController.addUserScript(observer)
             config.userContentController.add(context.coordinator, name: "utvMSE")
-            NSLog("[MSE Observer] installed (utv.mseShim=on, capture sink: %@)",
-                  MSECaptureSink.shared.captureRoot.path)
+            NSLog("[MSE Observer] installed (mode=%@, capture sink: %@)",
+                  bridge.rawValue, MSECaptureSink.shared.captureRoot.path)
         }
         #endif
 
@@ -269,21 +270,10 @@ extension WebPlayerView {
 
             if message.name == "utvMSE" {
                 #if os(macOS)
-                // Capture frames carry a base64-encoded segment alongside the
-                // log fields. Peel the b64 off so we don't smear binary data
-                // across stderr; the rest of the payload still gets logged.
-                if let s = message.body as? String,
-                   let json = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any],
-                   (json["kind"] as? String) == "capture",
-                   let b64 = json["b64"] as? String {
-                    MSECaptureSink.shared.write(payload: json, base64: b64)
-                    var redacted = json
-                    redacted["b64"] = "<\(b64.count) base64 chars>"
-                    NSLog("[MSE] %@", String(describing: redacted))
-                    return
-                }
-                #endif
+                handleMSEMessage(message)
+                #else
                 NSLog("[MSE] %@", String(describing: message.body))
+                #endif
                 return
             }
 
@@ -344,6 +334,79 @@ extension WebPlayerView {
 
             decisionHandler(.allow)
         }
+
+        #if os(macOS)
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            // Real navigations away (not SPA URL changes — those don't fire
+            // this delegate) tear down any live MSE players. SPA route changes
+            // within YouTube are handled by msId eviction in MSELiveRouter.
+            Task { @MainActor in MSELiveRouter.shared.handleNavigationAway() }
+        }
+        #endif
+
+        // MARK: - MSE message dispatch (macOS only)
+
+        #if os(macOS)
+        // Routes utvMSE events from the JS observer to MSECaptureSink (Phase 2)
+        // and/or MSELiveRouter (Phase 3b) based on the `utv.mseBridge` mode.
+        // Capture frames carry a base64-encoded segment alongside log fields;
+        // we peel b64 off the log line so stderr doesn't get smeared with
+        // binary, but pass the decoded bytes through to the live router when
+        // the bridge is .live or .both.
+        fileprivate func handleMSEMessage(_ message: WKScriptMessage) {
+            guard let s = message.body as? String,
+                  let json = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any]
+            else {
+                NSLog("[MSE] %@", String(describing: message.body))
+                return
+            }
+            let kind = (json["kind"] as? String) ?? "?"
+            let bridge = MSEBridgeMode.current
+
+            switch kind {
+            case "capture":
+                guard let b64 = json["b64"] as? String,
+                      let msId = json["msId"] as? Int,
+                      let sbId = json["sbId"] as? Int
+                else { return }
+                if bridge == .capture || bridge == .both {
+                    MSECaptureSink.shared.write(payload: json, base64: b64)
+                }
+                if bridge == .live || bridge == .both,
+                   let bytes = Data(base64Encoded: b64) {
+                    Task { @MainActor in
+                        MSELiveRouter.shared.handleAppendBuffer(msId: msId, sbId: sbId, data: bytes)
+                    }
+                }
+                var redacted = json
+                redacted["b64"] = "<\(b64.count) base64 chars>"
+                NSLog("[MSE] %@", String(describing: redacted))
+
+            case "ms.addSourceBuffer":
+                if bridge == .live || bridge == .both,
+                   let msId = json["msId"] as? Int,
+                   let sbId = json["sbId"] as? Int,
+                   let type = json["type"] as? String {
+                    Task { @MainActor in
+                        MSELiveRouter.shared.handleAddSourceBuffer(msId: msId, sbId: sbId, type: type)
+                    }
+                }
+                NSLog("[MSE] %@", String(describing: json))
+
+            case "ms.endOfStream":
+                if bridge == .live || bridge == .both,
+                   let msId = json["msId"] as? Int {
+                    Task { @MainActor in
+                        MSELiveRouter.shared.handleEndOfStream(msId: msId)
+                    }
+                }
+                NSLog("[MSE] %@", String(describing: json))
+
+            default:
+                NSLog("[MSE] %@", String(describing: json))
+            }
+        }
+        #endif
 
         // MARK: - JS Injection
 

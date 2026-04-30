@@ -174,13 +174,42 @@ Trigger: Debug menu → "Play Latest MSE Capture" (or set `utv.mseAutoPlayCaptur
 
 **Cross-platform note:** `AVMutableComposition`, `AVPlayer`, `AVPlayerLayer`, and `AVAssetResourceLoaderDelegate` (next phase) are all available on tvOS. Only `AVPlayerView` is macOS-only — on tvOS we'll swap it for `AVPlayerViewController`. The composition + player core ports verbatim.
 
-### Phase 3b — Live streaming via AVAssetResourceLoaderDelegate
+### Phase 3b — Live streaming — **done 2026-04-30**
 
-**Scope:** Replace "buffer whole session, then play" with byte-by-byte streaming so playback starts as MSE appends arrive. Two `AVAssetResourceLoaderDelegate`s (audio + video) sit behind custom-scheme `AVURLAsset`s; appendBuffer chunks land in growable per-stream buffers that wake any waiting loading requests. The composition pattern from 3a stays — only the `AVURLAsset` source changes.
+**Scope:** Replace "buffer whole session, then play" with streaming so playback starts as MSE appends arrive. AppendBuffer chunks are written to per-stream temp files; once the video stream has ~2 MB (~2-4 seconds), an AVMutableComposition is built from file-URL AVURLAssets and played via AVPlayer. Data continues appending to the temp files; AVAsset reads the growing files on demand via `stat()`.
 
-**Goal:** Live playback, basic seek works.
+**Why temp files, not AVAssetResourceLoaderDelegate:** The original plan was custom-scheme `AVURLAsset`s with `AVAssetResourceLoaderDelegate`. This failed because AVAsset caches `contentLength` from the initial `contentInformationRequest` and won't issue data requests past it. For a live stream, the resource grows beyond the initial reported length, so the delegate approach breaks:
+- `contentLength = Int64.max` → `-12876` (kAudioFileInvalidFileError)
+- `contentLength = -1` (HTTP unknown-length convention) → timeout
+- `contentLength = currentLength` → works for `load(.tracks)` but AVPlayer can't play because it won't request past the reported length
+- `contentLength = 10 GB` → AVAsset requests 1.4 GB chunks that can't be satisfied
 
-**Deliverable:** `MSEResourceLoader.swift`, fake-`<video>` event mirror. Sketch the `<video>` event surface needed (`progress`, `timeupdate`, `play`, `pause`, `ended`, `seeking`, `seeked`, `waiting`).
+Temp files avoid this entirely: AVAsset reads the file's actual size from the filesystem each time, so a growing file works naturally.
+
+**Architecture:**
+
+```
+JS appendBuffer → base64 postMessage → Swift decode → MSELiveRouter
+    → MSELivePlayer.append(sbId, data) → FileHandle.append to temp file
+MSELivePlayer.start() → AVURLAsset(fileURL) → load(.tracks) → composition → AVPlayer
+```
+
+**Deliverable:** `MSELivePlayer.swift` (temp-file-based player), `MSELiveRouter.swift` (singleton routing), `MSELiveStream.swift` + `MSELiveResourceLoader.swift` (kept but unused; may be useful for tvOS).
+
+#### Bridge modes
+
+`utv.mseBridge` selects how captured bytes are routed:
+- `capture` — tee to disk only (Phase 2)
+- `live` — route to MSELiveRouter → MSELivePlayer for AVPlayer playback
+- `both` — both sinks (useful during development for forensics alongside playback)
+
+#### MSELiveRouter
+
+Singleton (`MSELiveRouter.shared`) that routes JS events to the appropriate MSELivePlayer:
+- `handleAddSourceBuffer(msId:sbId:type:)` — creates per-SourceBuffer temp file in MSELivePlayer
+- `handleAppendBuffer(msId:sbId:data:)` — appends base64-decoded bytes; evicts older msId players (YouTube creates a dry-run msId before the live one)
+- `handleEndOfStream(msId:)` — forwarded to player (currently no-op for temp-file approach)
+- `handleNavigationAway()` — tears down all players
 
 ### Phase 3c — Overlay mode
 
@@ -208,7 +237,8 @@ This is the *reason* the shim exists — macOS already has native MSE; on macOS 
 - **`URL.createObjectURL` interception** — the player may cache `URL` before our document-start runs. Same pattern as fullscreen override has worked, but verify on `youtube.com/watch` specifically.
 - **Codec string round-trip** — *resolved in Phase 2.5.* YouTube probes `MediaSource.isTypeSupported(...)` ~80 times before constructing; we lie (`avc1.*` / `mp4a.*` / fMP4 only) and the player happily picks itag 137 + 140.
 - **Live VODs / DASH dynamic manifests** — segment timeline can change mid-playback. Out of scope for prototype; document if it breaks.
-- **Audio sync** — phase 1 confirmed YouTube uses **separate** audio/video SourceBuffers (not muxed). Phase 3 must drive two `AVAssetResourceLoaderDelegate`-backed assets and keep their clocks aligned, or build a JS-side muxer that interleaves into a single Matroska stream before handoff. Defer the choice until phase 3 prototyping.
+- **Audio sync** — *resolved in Phase 3b.* YouTube uses separate audio/video SourceBuffers (not muxed). The temp-file + composition approach gives each stream its own AVURLAsset; AVMutableComposition inserts both tracks at time zero and AVPlayer keeps them in sync. The moov atom in each stream's init segment declares the same full-video duration, so the composition's timeline is coherent.
+- **AVAssetResourceLoaderDelegate for live streaming** — *abandoned.* AVAsset caches contentLength from the initial contentInformationRequest and won't request past it. None of the standard values work for a growing resource. Temp files are the correct approach.
 - **Container is WebM/Matroska, not fMP4** — *resolved in Phase 2.5.* The codec lie forces YouTube onto fMP4 (verified via ffprobe: `ftyp dash, iso6avc1mp41`). AVFoundation ingests these segments natively on both macOS and tvOS.
 - **Two MediaSources per session** — phase 2 saw msId=1 (dry-run?) constructed before msId=2 (the one bound to `<video>.src`). Phase 3 must track which MS is currently the live one rather than assuming a singleton.
 

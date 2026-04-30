@@ -49,8 +49,13 @@ public struct AppRoot: Scene {
             }
             CommandMenu("Debug") {
                 MSEShimToggle()
+                MSEBridgePicker()
+                Divider()
                 Button("Play Latest MSE Capture") {
                     Task { @MainActor in MSEPlayer.playLatestCapture() }
+                }
+                Button("Replay MSE Capture (Live Pipeline)") {
+                    Task { @MainActor in MSELivePlayer.replayFromDisk() }
                 }
             }
         }
@@ -69,6 +74,20 @@ private struct MSEShimToggle: View {
 
     var body: some View {
         Toggle("MSE Observer (re-open player to apply)", isOn: $enabled)
+    }
+}
+
+private struct MSEBridgePicker: View {
+    @AppStorage("utv.mseBridge") private var raw: String = MSEBridgeMode.capture.rawValue
+    @AppStorage("utv.mseShim") private var shimEnabled: Bool = false
+
+    var body: some View {
+        Picker("MSE Bridge", selection: $raw) {
+            ForEach([MSEBridgeMode.capture, .live, .both]) { mode in
+                Text(mode.displayName).tag(mode.rawValue)
+            }
+        }
+        .disabled(!shimEnabled)
     }
 }
 #endif
