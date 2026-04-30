@@ -213,7 +213,7 @@ Singleton (`MSELiveRouter.shared`) that routes JS events to the appropriate MSEL
 
 ### Phase 3c — Port to tvOS — **the primary path**
 
-**Scope:** tvOS only. The `mse-observer.js` shim ships verbatim (pure JS). Replace the on-page `<video>` with native playback driven through the bridge, using `AVPlayerViewController` for all controls (play/pause, scrub, skip, fullscreen). Hide the WebView entirely via CSS opacity:0 since the native player provides the complete UI.
+**Scope:** tvOS only. The `mse-observer.js` shim ships verbatim (pure JS). Replace the on-page `<video>` with native playback driven through the bridge, using `AVPlayerViewController` for all controls (play/pause, scrub, skip, fullscreen). Hide the `<video>` element via `video.style.display = 'none'` and mute audio via `video.muted = true`, all from the JS shim. The WebView remains for MSE capture and DOM interactions.
 
 The macOS implementation remains untouched — the shim was only a dev tool for iteration, not a user-facing feature. tvOS is the target since the WKWebView has no `MediaSource` global at all, making the shim the only way to drive MSE-gated content.
 

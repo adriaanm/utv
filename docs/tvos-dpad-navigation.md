@@ -1,16 +1,19 @@
 # tvOS d-pad Navigation Inside the WKWebView
 
-Status: **pending.** Pick up after the first hardware sideload confirms (a) Mac → TV consent-cookie sync delivers the SOCS cookie, (b) the YouTube watch page loads, and (c) playback starts on the device. Until those are green, this work has no surface to test against.
+Status: **pending.** Post-MSE-shim MVP. After the MSE shim delivers native AVPlayerViewController playback with hidden WebView, the focus shim is only needed for interactions we don't cover with native controls.
 
 ## Why
 
-The Siri Remote talks to the tvOS focus engine, which only walks SwiftUI / UIKit views. WKWebView is a single opaque view from the focus engine's perspective — focus stops at its border and never enters the DOM. Concretely on Apple TV today:
+The Siri Remote talks to the tvOS focus engine, which only walks SwiftUI / UIKit views. WKWebView is a single opaque view from the focus engine's perspective — focus stops at its border and never enters the DOM.
 
-- The user can't click YouTube's GDPR consent banner. (Currently sidestepped by syncing the SOCS cookie from the Mac — see [docs/sync-design.md](sync-design.md) — but that's a one-time bypass for *one* unclickable element.)
-- The user can't pick a quality, toggle captions, scrub the timeline, click "Watch on YouTube", or interact with anything else inside the page.
-- The eventual focus-driven channel/video browser, if built as HTML inside the same WebView (currently the plan), is unusable without this bridge.
+With the MSE-shim/tvOS approach, the WebView is hidden (CSS opacity:0) and `AVPlayerViewController` provides native playback controls (play/pause, scrub, skip, fullscreen). However, some YouTube interactions still require DOM access:
 
-So d-pad → DOM is the prerequisite for the WKWebView strategy to be a complete UI, not just a video sink.
+- Search (text entry needs the WebView's search box)
+- Channel browsing within YouTube (if we don't go full native SwiftUI)
+- Quality selection, captions toggling (if not surfaced via native player)
+- Any "Open in Browser" actions
+
+The focus shim is therefore scoped to these remaining interactions, not the full player chrome (which `AVPlayerViewController` already handles).
 
 ## Approach
 
@@ -44,14 +47,12 @@ The current bet is on the JS shim because it's incremental (each fix is a small 
 
 ## Definition of done
 
-1. From a fresh launch on Apple TV, the user can navigate the YouTube watch page (cards, recommendations, like button, captions toggle, quality menu) using only the Siri Remote.
-2. Search box is reachable and triggers tvOS text entry.
-3. Player controls (play/pause, seek ±10s, fullscreen) respond to remote presses while focus is on the video.
-4. `menu` button exits the player back to a SwiftUI parent view rather than killing the app.
-5. No regressions on macOS — the shim is `#if os(tvOS)` only, or stays no-op when no `UIPressesEvent` handler is attached.
-6. Doc is rewritten as a guide ("how the focus shim works") once shipped, per [CLAUDE.md](../CLAUDE.md) working principles.
+1. Search box on YouTube is reachable and triggers tvOS text entry.
+2. `menu` button provides navigation (SPA back if `history.length > 1`, otherwise exit to SwiftUI parent).
+3. No regressions on macOS — the shim is `#if os(tvOS)` only.
+4. Doc rewritten as a guide once shipped.
 
 ## Out of scope
 
-- Replacing YouTube's player with native AVPlayer. Stream-extraction was rejected at the start of the tvOS port — see [project memory](../.claude/projects/-Users-adriaan-g-utv/memory/project_tvos_port_strategy.md).
-- A general-purpose tvOS web browser. We only need utv's specific YouTube flows to work.
+- Player controls — `AVPlayerViewController` handles play/pause, scrub, skip, fullscreen natively.
+- A general-purpose tvOS web browser. We only need utv's specific YouTube flows.
