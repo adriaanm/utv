@@ -211,25 +211,20 @@ Singleton (`MSELiveRouter.shared`) that routes JS events to the appropriate MSEL
 - `handleEndOfStream(msId:)` — forwarded to player (currently no-op for temp-file approach)
 - `handleNavigationAway()` — tears down all players
 
-### Phase 3c — Port to tvOS — **in progress**
+### Phase 3c — Port to tvOS — **done 2026-04-30**
 
-**Scope:** tvOS only. The `mse-observer.js` becomes a replacement `ShimMediaSource` on tvOS (not just a wrapper) — the current observer exits early when `typeof MediaSource === 'undefined'`. The JS creates blob URLs, captures `appendBuffer` chunks, and posts them via `utvMSE` message handler. Hide the on-page `<video>` via CSS (`opacity: 0`), mute audio, and position an `AVPlayerViewController` as a native overlay on top of the hidden WKWebView. The WebView captures MSE chunks and forwards them to the bridge; `AVPlayerViewController` provides all playback controls (play/pause, scrub, skip, fullscreen) natively.
+**Scope:** tvOS only. `mse-shim-tvos.js` is a full `ShimMediaSource` replacement (extends `EventTarget`, not `MediaSource` — there is no `MediaSource` on tvOS). It captures `appendBuffer` chunks and posts them via the `utvMSE` message handler. The on-page `<video>` is hidden via injected CSS; the whole WKWebView is hidden in Swift once the native player is ready. `AVPlayerViewController` presents over the WKWebView and provides all playback controls natively.
 
 The macOS implementation remains untouched — the shim was only a dev tool for iteration, not a user-facing feature. tvOS is the target since the WKWebView has no `MediaSource` global at all, making the shim the only way to drive MSE-gated content.
 
-**Key change from original plan:** No SwiftUI overlay mode. Instead, go straight to tvOS with a hidden WKWebView (`opacity: 0`) and a floating `AVPlayerViewController` that receives the video URL directly from the MSE bridge. This bypasses:
-1. The overlay coordination complexity (syncing play/pause between JS and native views)
-2. The need to intercept and hide YouTube's player chrome via CSS
+**Architecture:**
+- `MSEBridge.current` returns `.live` unconditionally on tvOS (no UserDefaults gate — there's no Debug menu on Apple TV).
+- `mse-shim-tvos.js` fires `sourceopen` via `setTimeout(0)` after `createObjectURL` so YouTube's player proceeds to `addSourceBuffer`. Intercepts `HTMLVideoElement.src` setter to swallow the fake blob URL, preventing a WebKit media error that would trigger YouTube's fallback path.
+- `MSELivePlayer.present(player:)` posts `MSELivePlayerReady` via `NotificationCenter` instead of opening an `NSWindow`.
+- `UtvFocusHostView` observes `MSELivePlayerReady`, hides the WKWebView, and presents `AVPlayerViewController` via the responder-chain VC.
+- Core streaming logic (temp files, `AVMutableComposition`, `AVPlayer`) is shared across platforms; only the presentation layer differs.
 
-**Deliverable:** tvOS-native `MSELivePlayer` (tvOS target in same file via `#if os(tvOS)`) that uses `AVPlayerViewController` instead of `AVPlayerView`, hidden WKWebView for MSE capture, automatic fallback to progressive playback for H.264-less content.
-
-**Approach:**
-1. Create tvOS replacement shim — split `mse-observer.js` into `mse-observer.js` (macOS wrapper) and `mse-shim-tvos.js` (tvOS replacement inheriting from `EventTarget`, not `MediaSource`)
-2. Add `#if os(tvOS)` block to `MSELivePlayer.swift` with `AVPlayerViewController` presentation
-3. Core streaming logic (temp files, composition building) shares across platforms
-4. Hide the WKWebView: `webView.setValue(true, forKey: "hidden")` + CSS `.ytp-player-content { opacity: 0 }`
-5. The JS emits `window.utvMSEShimReady` event after constructing the fake blob URL; tvOS injects the player view
-6. Audio/video sync works identically to macOS (separate streams in composition at time zero)
+**Deliverables:** `Sources/utvCore/Resources/mse-shim-tvos.js`, `#if os(tvOS)` paths in `MSELivePlayer.swift` and `UtvFocusHostView.swift`, `MSEBridge.swift` tvOS override.
 
 ### Phase 4 — Subtitles (deferred)
 

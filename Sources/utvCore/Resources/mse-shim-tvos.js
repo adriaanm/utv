@@ -202,5 +202,41 @@
         return RealCreateObjectURL(obj);
     };
 
+    // Intercept HTMLVideoElement.src to prevent a media error on the fake
+    // blob URL. WebKit would fail to fetch blob:utv-shim/... and fire an
+    // error event that could trigger YouTube's fallback path out of MSE.
+    const shimSrcMap = new WeakMap(); // element -> intercepted fake src
+    const mediaSrcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (mediaSrcDesc && mediaSrcDesc.set) {
+        Object.defineProperty(HTMLVideoElement.prototype, 'src', {
+            set: function (val) {
+                if (typeof val === 'string' && val.startsWith('blob:utv-shim/')) {
+                    shimSrcMap.set(this, val);
+                    post({ kind: 'video.src.intercepted', t: ts(), val });
+                    return;
+                }
+                mediaSrcDesc.set.call(this, val);
+            },
+            get: function () {
+                return shimSrcMap.get(this) || mediaSrcDesc.get.call(this);
+            },
+            configurable: true,
+        });
+    }
+
+    // Hide the on-page video element so there's no visual flash before
+    // AVPlayerViewController takes over. Belt-and-suspenders alongside
+    // webView.isHidden on the Swift side.
+    function injectHideStyle() {
+        const s = document.createElement('style');
+        s.textContent = 'video { opacity: 0 !important; visibility: hidden !important; }';
+        (document.head || document.documentElement || document.body).appendChild(s);
+    }
+    if (document.head) {
+        injectHideStyle();
+    } else {
+        document.addEventListener('DOMContentLoaded', injectHideStyle, { once: true });
+    }
+
     post({ kind: 'observer.installed', t: ts() });
 })();
