@@ -145,9 +145,25 @@ Phase 3 starts on (1) since the bytes path already works; (2) becomes the optimi
 
 The probe code lives behind `utv.mseShim` in `Sources/utvCore/MSEProbeHandler.swift` + WebPlayerView; safe to leave installed for re-running if WebKit ships new isolated-world or structured-clone semantics.
 
+### Phase 2.5 — Force H.264 + AAC + fMP4 — **done 2026-04-30**
+
+**Scope:** Lie in `MediaSource.isTypeSupported`. Return `false` for any `audio/webm` or `video/webm` MIME type, and for codec parameters outside `avc1.*` / `avc3.*` / `mp4a.*`. YouTube's player respects `isTypeSupported` when picking a stream; with WebM/VP9/Opus/AV1 marked unsupported, it downshifts to itag 137 + 140 (1080p H.264 video + AAC audio, both fMP4).
+
+**Why this matters:** Phase 2 confirmed YouTube was serving WebM/VP9 4K — a container AVFoundation can't open and bitrates the base64 transport would struggle with. Forcing H.264 + AAC + fMP4 collapses two problems at once: (a) AVFoundation ingests fMP4 natively (no remuxing in Phase 3), and (b) 1080p H.264 ~4–6 Mbps fits comfortably inside the base64-over-`postMessage` budget on Apple TV 4K.
+
+**Result:** `addSourceBuffer` in the trace went from `audio/webm; codecs="opus"` + `video/webm; codecs="vp09..."` (Phase 1/2) to `audio/mp4; codecs="mp4a.40.2"` + `video/mp4; codecs="avc1.640028"`. ffprobe on captured init+media segments confirms intact fMP4: `h264 (High) (avc1)` 1920×1080 24 fps 4639 kb/s and `aac (LC) (mp4a)` 44100 Hz stereo 128 kb/s.
+
+**Caveats:**
+- A small fraction of uploads have no 1080p H.264 (HDR, some modern reuploads). YouTube downgrades to 720p H.264 or fails. Fall back to "WKWebView native progressive" for that tail.
+- Live VODs and long-form livestream archives are SABR-only — residual problem class even after this. Defer.
+
+**Deliverable:** Codec filter in `Sources/utvCore/Resources/mse-observer.js` (`lieIsTypeSupported`).
+
 ### Phase 3 — Playback (macOS, ~1-2 days)
 
-**Scope:** Wire received bytes into `AVAssetResourceLoaderDelegate` backing an `AVPlayerItem`. `AVPlayerLayer` overlays the WebView; `<video>` is muted/hidden. Mirror AVPlayer's clock back into the shim so the player's `currentTime` reads make sense.
+**Scope:** Wire received fMP4 bytes into `AVAssetResourceLoaderDelegate` backing an `AVPlayerItem`. Two delegates (one per SourceBuffer: H.264 video, AAC audio) feeding two `AVURLAsset`s; clocks stay aligned via `AVPlayer` master clock. `AVPlayerLayer` overlays the WebView; `<video>` is muted/hidden. Mirror AVPlayer's clock back into the shim so the player's `currentTime` reads make sense.
+
+**Simplified vs. earlier sketch:** No Matroska parsing, no remuxing, no VP9 hardware-decode probing. fMP4 segments concatenate cleanly behind the resource loader.
 
 **Goal:** One end-to-end video, audio in sync, basic seek works.
 
@@ -161,20 +177,22 @@ The probe code lives behind `utv.mseShim` in `Sources/utvCore/MSEProbeHandler.sw
 
 **Deliverable:** Hardened shim. Known-broken edge cases documented.
 
-### Phase 5 — Port to tvOS (~half day)
+### Phase 5 — Port to tvOS (~half day) — **the primary path**
 
 **Scope:** Shim ships verbatim (it's pure JS in `Resources/`). Swap host view from `NSView`+`AVPlayerView` (macOS) to `UIView`+`AVPlayerLayer` (tvOS). Validate against the videos that currently stall.
 
-**Deliverable:** mse-shim path enabled on tvOS by default if it works; fall back to the existing WKWebView-only path otherwise.
+This is the *reason* the shim exists — macOS already has native MSE; on macOS the shim is just the dev environment. tvOS WKWebView has no `MediaSource` global at all, so on tvOS the shim isn't an A/B option: it's the only way to drive MSE-gated content. (Codec lie still applies on macOS, both for parity with tvOS and so the captured byte stream is the one we'll actually feed AVPlayer.)
+
+**Deliverable:** mse-shim path enabled on tvOS by default; fall back to the existing WKWebView-only path for the H.264-less tail and SABR-only live VODs.
 
 ## Open questions / risks
 
 - **`<video>.src` with `blob:utv-shim/...`** — does WKWebView actually load a custom-scheme URL set on `<video>.src`? May need to set the `<video>`'s source via `<source>` child element instead, or use `MediaSource.canConstructInDedicatedWorker` etc. tricks. Probe early.
 - **`URL.createObjectURL` interception** — the player may cache `URL` before our document-start runs. Same pattern as fullscreen override has worked, but verify on `youtube.com/watch` specifically.
-- **Codec string round-trip** — YouTube probes `MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"')` etc. before constructing. Shim must answer truthfully (consult `AVURLAsset` / `AVAssetResourceLoader` capabilities) so the player picks codecs we can actually feed to AVPlayer.
+- **Codec string round-trip** — *resolved in Phase 2.5.* YouTube probes `MediaSource.isTypeSupported(...)` ~80 times before constructing; we lie (`avc1.*` / `mp4a.*` / fMP4 only) and the player happily picks itag 137 + 140.
 - **Live VODs / DASH dynamic manifests** — segment timeline can change mid-playback. Out of scope for prototype; document if it breaks.
 - **Audio sync** — phase 1 confirmed YouTube uses **separate** audio/video SourceBuffers (not muxed). Phase 3 must drive two `AVAssetResourceLoaderDelegate`-backed assets and keep their clocks aligned, or build a JS-side muxer that interleaves into a single Matroska stream before handoff. Defer the choice until phase 3 prototyping.
-- **Container is WebM/Matroska, not fMP4** — confirmed in phase 2 ffprobe output. AVFoundation supports Matroska on macOS Sonoma+, but VP9 hardware decode and tvOS Matroska support need probing before phase 5. If tvOS can't ingest Matroska, phase 3's resource-loader will need to remux on the fly (or we negotiate codecs via `isTypeSupported` to force a container the player has fMP4 fallback for).
+- **Container is WebM/Matroska, not fMP4** — *resolved in Phase 2.5.* The codec lie forces YouTube onto fMP4 (verified via ffprobe: `ftyp dash, iso6avc1mp41`). AVFoundation ingests these segments natively on both macOS and tvOS.
 - **Two MediaSources per session** — phase 2 saw msId=1 (dry-run?) constructed before msId=2 (the one bound to `<video>.src`). Phase 3 must track which MS is currently the live one rather than assuming a singleton.
 
 ## Out of scope (for now)

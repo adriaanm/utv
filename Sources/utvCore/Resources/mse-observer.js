@@ -182,9 +182,30 @@
 
     // Preserve static methods (isTypeSupported especially — the player calls
     // it before constructing). Wrap to log codec queries.
+    //
+    // Codec lie: report only H.264 video + AAC audio in fMP4 as supported.
+    // YouTube respects MediaSource.isTypeSupported when picking a stream — if
+    // we deny vp09/av01/opus/vorbis, the player downshifts to itag 137 (1080p
+    // H.264 fMP4) + itag 140 (AAC fMP4), which AVFoundation can ingest natively
+    // without remuxing. See docs/mse-shim.md "Force H.264 + AAC + fMP4".
     const RealIsTypeSupported = RealMS.isTypeSupported.bind(RealMS);
+    function codecAllowed(codec) {
+        const c = codec.trim().toLowerCase();
+        return c.startsWith('avc1.') || c.startsWith('avc3.')
+            || c.startsWith('mp4a.') || c === 'mp4a';
+    }
+    function lieIsTypeSupported(type) {
+        if (/^\s*(audio|video)\/webm/i.test(type)) return false;
+        const m = /codecs\s*=\s*"?([^";]+)"?/i.exec(type);
+        if (!m) return RealIsTypeSupported(type);
+        const codecs = m[1].split(',').map(function (s) { return s.trim(); });
+        for (let i = 0; i < codecs.length; i++) {
+            if (!codecAllowed(codecs[i])) return false;
+        }
+        return RealIsTypeSupported(type);
+    }
     ObservedMediaSource.isTypeSupported = function (type) {
-        const supported = RealIsTypeSupported(type);
+        const supported = lieIsTypeSupported(type);
         post({ kind: 'ms.isTypeSupported', t: ts(), type, supported });
         return supported;
     };
