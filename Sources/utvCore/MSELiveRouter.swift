@@ -1,7 +1,6 @@
-#if os(macOS)
 import Foundation
 
-// Phase 3b of docs/mse-shim.md.
+// Phase 3b (macOS) and Phase 3c (tvOS) of docs/mse-shim.md.
 //
 // Singleton router for live MSE bytes. WebPlayerView's utvMSE message handler
 // dispatches parsed events here when MSEBridgeMode is .live or .both.
@@ -59,4 +58,3 @@ public final class MSELiveRouter {
         return p
     }
 }
-#endif

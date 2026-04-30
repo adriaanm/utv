@@ -1,16 +1,13 @@
-#if os(macOS)
 import Foundation
 import AVFoundation
 import AVKit
-import AppKit
 
-// Phase 3b of docs/mse-shim.md.
+// Phase 3b (macOS) and Phase 3c (tvOS) of docs/mse-shim.md.
 //
 // One MSELivePlayer per active MediaSource (msId). Accumulates per-stream
 // fMP4 bytes in temp files (one per SourceBuffer), builds an AVMutableComposition
-// once enough data is buffered, and presents AVPlayer in a window. More data
-// is appended to the temp files as it arrives; AVAsset reads from the files
-// on demand.
+// once enough data is buffered, and presents AVPlayer. More data is appended
+// to the temp files as it arrives; AVAsset reads from the files on demand.
 //
 // Uses temp files instead of AVAssetResourceLoaderDelegate because AVAsset
 // caches contentLength from the initial contentInformationRequest and won't
@@ -29,8 +26,13 @@ public final class MSELivePlayer {
     public let msId: Int
 
     private var streams: [Int: StreamState] = [:]   // sbId -> state
-    private var player: AVPlayer?
+    private(set) var player: AVPlayer?
+    #if os(macOS)
     private var window: NSWindow?
+    #endif
+    #if os(tvOS)
+    private var playerVC: AVPlayerViewController?
+    #endif
     private var started = false
     private var tmpDir: URL?
 
@@ -73,8 +75,13 @@ public final class MSELivePlayer {
 
     public func tearDown() {
         player?.pause()
+        #if os(macOS)
         window?.orderOut(nil)
         window = nil
+        #endif
+        #if os(tvOS)
+        playerVC = nil
+        #endif
         player = nil
         streams.removeAll()
         // Clean up temp files
@@ -168,6 +175,7 @@ public final class MSELivePlayer {
     }
 
     private func present(player: AVPlayer) {
+        #if os(macOS)
         let view = AVPlayerView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
         view.player = player
         view.controlsStyle = .floating
@@ -179,6 +187,18 @@ public final class MSELivePlayer {
         win.center()
         win.makeKeyAndOrderFront(nil)
         self.window = win
+        #endif
+        #if os(tvOS)
+        // On tvOS, store the player and notify the coordinator to present AVPlayerViewController
+        self.player = player
+        playerVC = nil
+        NSLog("[MSELive] ms\(msId) player ready, notifying coordinator")
+        NotificationCenter.default.post(
+            name: NSNotification.Name("MSELivePlayerReady"),
+            object: player,
+            userInfo: ["msId": msId]
+        )
+        #endif
     }
 
     private func streamKind(forMime mime: String) -> MSELiveStream.Kind {
@@ -263,4 +283,3 @@ public final class MSELivePlayer {
         return .video
     }
 }
-#endif

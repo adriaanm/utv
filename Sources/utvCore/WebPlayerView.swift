@@ -113,10 +113,7 @@ extension WebPlayerView {
 
         // MSE observer + bridge (phases 1-3 of docs/mse-shim.md). Gated by
         // UserDefaults `utv.mseShim`; routing mode (`utv.mseBridge`) selects
-        // between capture-to-disk, live AVPlayer, or both. No-op on tvOS —
-        // there's no real MediaSource to wrap. Bytes ride through the utvMSE
-        // message channel (CSP blocks fetch() to custom schemes from a
-        // YouTube page).
+        // between capture-to-disk, live AVPlayer, or both.
         let bridge = MSEBridgeMode.current
         if bridge != .off,
            let observerURL = utvResource("mse-observer", withExtension: "js"),
@@ -126,6 +123,22 @@ extension WebPlayerView {
             config.userContentController.add(context.coordinator, name: "utvMSE")
             NSLog("[MSE Observer] installed (mode=%@, capture sink: %@)",
                   bridge.rawValue, MSECaptureSink.shared.captureRoot.path)
+        }
+        #endif
+
+        #if os(tvOS)
+        // MSE shim for tvOS (Phase 3c). tvOS has no native MediaSource, so we
+        // install a replacement shim that captures appendBuffer and routes to
+        // AVPlayerViewController via MSELiveRouter. The hidden WKWebView still
+        // drives the YouTube player, but MSE chunks feed native playback.
+        let bridge = MSEBridgeMode.current
+        if bridge != .off,
+           let shimURL = utvResource("mse-shim-tvos", withExtension: "js"),
+           let shimSource = try? String(contentsOf: shimURL, encoding: .utf8),
+           let shim = makePageUserScript(source: shimSource, injectionTime: .atDocumentStart, forMainFrameOnly: false) {
+            config.userContentController.addUserScript(shim)
+            config.userContentController.add(context.coordinator, name: "utvMSE")
+            NSLog("[MSE Shim tvOS] installed (mode=%@)", bridge.rawValue)
         }
         #endif
 
@@ -269,11 +282,7 @@ extension WebPlayerView {
             }
 
             if message.name == "utvMSE" {
-                #if os(macOS)
                 handleMSEMessage(message)
-                #else
-                NSLog("[MSE] %@", String(describing: message.body))
-                #endif
                 return
             }
 
@@ -335,20 +344,17 @@ extension WebPlayerView {
             decisionHandler(.allow)
         }
 
-        #if os(macOS)
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             // Real navigations away (not SPA URL changes — those don't fire
             // this delegate) tear down any live MSE players. SPA route changes
             // within YouTube are handled by msId eviction in MSELiveRouter.
             Task { @MainActor in MSELiveRouter.shared.handleNavigationAway() }
         }
-        #endif
 
-        // MARK: - MSE message dispatch (macOS only)
+        // MARK: - MSE message dispatch
 
-        #if os(macOS)
-        // Routes utvMSE events from the JS observer to MSECaptureSink (Phase 2)
-        // and/or MSELiveRouter (Phase 3b) based on the `utv.mseBridge` mode.
+        // Routes utvMSE events from the JS observer/shim to MSECaptureSink
+        // and/or MSELiveRouter based on the `utv.mseBridge` mode.
         // Capture frames carry a base64-encoded segment alongside log fields;
         // we peel b64 off the log line so stderr doesn't get smeared with
         // binary, but pass the decoded bytes through to the live router when
@@ -406,7 +412,6 @@ extension WebPlayerView {
                 NSLog("[MSE] %@", String(describing: json))
             }
         }
-        #endif
 
         // MARK: - JS Injection
 

@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 // Phase 2 of docs/mse-shim.md (capture only — no playback).
@@ -67,4 +66,3 @@ final class MSECaptureSink {
         }
     }
 }
-#endif
