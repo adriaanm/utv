@@ -211,25 +211,17 @@ Singleton (`MSELiveRouter.shared`) that routes JS events to the appropriate MSEL
 - `handleEndOfStream(msId:)` — forwarded to player (currently no-op for temp-file approach)
 - `handleNavigationAway()` — tears down all players
 
-### Phase 3c — Overlay mode
+### Phase 3c — Port to tvOS — **the primary path**
 
-**Scope:** Stop opening a separate window. Mount `AVPlayerLayer` over the WKWebView, mute the on-page `<video>`, drive playback exclusively through the bridge. Sets up the user-facing form factor for the tvOS port.
+**Scope:** tvOS only. The `mse-observer.js` shim ships verbatim (pure JS). Replace the on-page `<video>` with native playback driven through the bridge, using `AVPlayerViewController` for all controls (play/pause, scrub, skip, fullscreen). Hide the WebView entirely via CSS opacity:0 since the native player provides the complete UI.
 
-### Phase 4 — State-machine fidelity (macOS, ~1-2 days)
+The macOS implementation remains untouched — the shim was only a dev tool for iteration, not a user-facing feature. tvOS is the target since the WKWebView has no `MediaSource` global at all, making the shim the only way to drive MSE-gated content.
 
-**Scope:** Whatever phase 1's logs surface — `SourceBuffer.buffered` / `seekable` / `duration` accuracy, quota errors, `updateend` timing, `endOfStream` semantics, ABR codec switches (multiple SourceBuffers, codec changes mid-stream).
+**Deliverable:** mse-shim path enabled on tvOS by default with hidden WebView; `AVPlayerViewController` shows native controls automatically. Fall back to existing WKWebView-only path for the H.264-less tail and SABR-only live VODs.
 
-**Goal:** Long videos, scrubs, ABR up/down switches, end-of-stream all clean. Compare against native MSE side-by-side via the menu-bar toggle.
+### Phase 4 — Subtitles (deferred)
 
-**Deliverable:** Hardened shim. Known-broken edge cases documented.
-
-### Phase 5 — Port to tvOS (~half day) — **the primary path**
-
-**Scope:** Shim ships verbatim (it's pure JS in `Resources/`). Swap host view from `NSView`+`AVPlayerView` (macOS) to `UIView`+`AVPlayerLayer` (tvOS). Validate against the videos that currently stall.
-
-This is the *reason* the shim exists — macOS already has native MSE; on macOS the shim is just the dev environment. tvOS WKWebView has no `MediaSource` global at all, so on tvOS the shim isn't an A/B option: it's the only way to drive MSE-gated content. (Codec lie still applies on macOS, both for parity with tvOS and so the captured byte stream is the one we'll actually feed AVPlayer.)
-
-**Deliverable:** mse-shim path enabled on tvOS by default; fall back to the existing WKWebView-only path for the H.264-less tail and SABR-only live VODs.
+**Scope:** Text track extraction and rendering via AVPlayerViewController's built-in subtitle support. Deferred until playback core is stable.
 
 ## Open questions / risks
 
@@ -240,14 +232,14 @@ This is the *reason* the shim exists — macOS already has native MSE; on macOS 
 - **Audio sync** — *resolved in Phase 3b.* YouTube uses separate audio/video SourceBuffers (not muxed). The temp-file + composition approach gives each stream its own AVURLAsset; AVMutableComposition inserts both tracks at time zero and AVPlayer keeps them in sync. The moov atom in each stream's init segment declares the same full-video duration, so the composition's timeline is coherent.
 - **AVAssetResourceLoaderDelegate for live streaming** — *abandoned.* AVAsset caches contentLength from the initial contentInformationRequest and won't request past it. None of the standard values work for a growing resource. Temp files are the correct approach.
 - **Container is WebM/Matroska, not fMP4** — *resolved in Phase 2.5.* The codec lie forces YouTube onto fMP4 (verified via ffprobe: `ftyp dash, iso6avc1mp41`). AVFoundation ingests these segments natively on both macOS and tvOS.
-- **Two MediaSources per session** — phase 2 saw msId=1 (dry-run?) constructed before msId=2 (the one bound to `<video>.src`). Phase 3 must track which MS is currently the live one rather than assuming a singleton.
+- **Two MediaSources per session** — phase 2 saw msId=1 (dry-run?) constructed before msId=2 (the one bound to `<video>.src`). Phase 3c must track which MS is currently the live one rather than assuming a singleton.
 
 ## Out of scope (for now)
 
 - DRM / EME (YouTube paid content uses Widevine — won't work via this path).
-- Casting / AirPlay routing of the AVPlayer overlay.
+- Casting / AirPlay routing of the AVPlayer.
 - Background audio / picture-in-picture.
-- Replacing the WKWebView entirely. The page DOM is still the source of truth for chrome and SPA navigation; we only commandeer the `<video>`.
+- Replacing the WKWebView on macOS. The shim was only for dev iteration; on macOS the native MSE path remains primary.
 
 ## When done
 
