@@ -32,8 +32,14 @@ public enum MSEBridgeMode: String, CaseIterable, Identifiable {
     }
 
     public static var current: MSEBridgeMode {
+        #if os(tvOS)
+        // tvOS has no native MediaSource — the shim is the only playback path,
+        // always route to AVPlayer.
+        return .live
+        #else
         guard UserDefaults.standard.bool(forKey: "utv.mseShim") else { return .off }
         let raw = UserDefaults.standard.string(forKey: "utv.mseBridge") ?? "capture"
         return MSEBridgeMode(rawValue: raw) ?? .capture
+        #endif
     }
 }
