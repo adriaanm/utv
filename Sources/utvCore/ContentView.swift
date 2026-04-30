@@ -41,6 +41,26 @@ struct ContentView: View {
                 await refreshAll()
             }
         }
+        .task {
+            // Debug auto-play hook (utv.autoPlayOnLaunch) — pairs with utv.mseShim
+            // for `just observe-mse` so the observer captures real YouTube MSE traffic
+            // without manual clicks. Picks the most recent video from SwiftData.
+            guard UserDefaults.standard.bool(forKey: "utv.autoPlayOnLaunch") else { return }
+            for _ in 0..<25 {
+                var descriptor = FetchDescriptor<Video>(
+                    sortBy: [SortDescriptor(\.publishedAt, order: .reverse)]
+                )
+                descriptor.fetchLimit = 1
+                if let video = (try? modelContext.fetch(descriptor))?.first {
+                    NSLog("[Autoplay] launching %@ — %@", video.videoID, video.title)
+                    playingVideo = video
+                    columnVisibility = .detailOnly
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            NSLog("[Autoplay] no video available after 5s")
+        }
         .onChange(of: selectedChannel) { _, newValue in
             if newValue != nil {
                 if playingVideo != nil {

@@ -1,0 +1,189 @@
+# MSE shim → native AVPlayer bridge
+
+Status: **planning.** Iterating on macOS first (real MSE works there, fast iteration), then porting to tvOS where the shim is the only path forward.
+
+## Problem
+
+tvOS WKWebView doesn't expose MSE: `typeof MediaSource === 'undefined'` (the IDL bindings are compiled out, confirmed 2026-04-28; see `project_tvos_webcodecs_dead.md` memory). YouTube's player falls back to progressive `videoplayback?...` URLs on `<video>`, which mostly works but stalls on some videos (long ones, livestream VODs, certain PoToken-gated streams).
+
+WebCodecs is also exposed-but-useless on tvOS: `VideoDecoder` constructor is defined, but every `VideoDecoder.isConfigSupported(...)` returns `supported: false` for H.264 / HEVC / VP9 / AV1 at 1080p. So a JS-side decoder isn't viable.
+
+But Swift has full hardware decode via AVPlayer / VideoToolbox. The bridge we need: JS-level shim that pretends to be `MediaSource`, captures `appendBuffer` chunks, ships them to Swift, and feeds them to AVPlayer.
+
+## Architecture
+
+```
+YouTube player (compiled JS)
+    │  new MediaSource(); src = URL.createObjectURL(ms)
+    ▼
+ShimMediaSource / ShimSourceBuffer  (our user script)
+    │  appendBuffer(ArrayBuffer)
+    ▼
+fetch('utv://mse/seg', {method:'POST', body: chunk})
+    │  WKURLSchemeHandler in Swift
+    ▼
+AVAssetResourceLoaderDelegate  (serves bytes for customscheme:// URL)
+    │
+    ▼
+AVPlayer + AVPlayerLayer  (overlays the WebView; <video> hidden)
+```
+
+The shim doesn't decode anything in JS. It's a transport.
+
+## Why macOS first
+
+- Real MSE exists, so we can run a **transparent observer** wrapper alongside the native implementation and discover what YouTube's player actually calls. tvOS doesn't have that affordance.
+- Faster iteration cycle: `swift run` vs `redeploy-tv`.
+- Same WebKit/WKWebView surface — anything JS-level we get working ports to tvOS verbatim. The Swift side has minor differences (`AVPlayerView` vs `UIView`+`AVPlayerLayer`).
+- A debug flag (`UserDefaults` key `utv.mseShim`, exposed as a menu-bar toggle) gates injection. Default off; flip on per-session for A/B against real MSE.
+
+## How `MediaSource` overriding works
+
+`MediaSource` is just a writable global. Inject a `WKUserScript` at `.atDocumentStart`, `forMainFrameOnly: false`, that runs before YouTube's bundle:
+
+```js
+const RealMS = window.MediaSource;       // keep for fallback / instanceof checks
+const RealCreateObjectURL = URL.createObjectURL.bind(URL);
+
+class ShimMediaSource extends EventTarget { /* ... */ }
+
+window.MediaSource = ShimMediaSource;
+
+URL.createObjectURL = function(obj) {
+    if (obj instanceof ShimMediaSource) {
+        const handle = registerShim(obj);
+        return `blob:utv-shim/${handle}`;
+    }
+    return RealCreateObjectURL(obj);
+};
+```
+
+Same playbook as the existing fullscreen override at `Sources/utvCore/WebPlayerView.swift:86`. The video element's subsequent `<video>.src = blob:utv-shim/...` is what the shim has to drive — see "State-machine fidelity" below.
+
+## Phases
+
+### Phase 1 — Observe (macOS) — **done 2026-04-29**
+
+**Scope:** Wrap, don't replace. `ShimMediaSource` extends `MediaSource` and proxies every method/event with `console.log` (count + size only — don't dump segment bytes to console). Same for `SourceBuffer`.
+
+**Goal:** Concrete log of what the player calls, in what order, at what cadence — `addSourceBuffer` codec strings, `appendBuffer` byte counts, `updateend` timing, `buffered`/`seekable` reads, `endOfStream`, quota errors, and any properties YouTube introspects we didn't anticipate.
+
+**Deliverable:** `Sources/utvCore/Resources/mse-observer.js` (only injected when `utv.mseShim` is on). Trace captured via `just observe-mse`.
+
+#### Iteration setup
+
+- `defaults write com.utv.app utv.mseShim -bool YES` — enable observer in WebPlayerView.
+- `defaults write com.utv.app utv.autoPlayOnLaunch -bool YES` — ContentView auto-launches the most recent video on first appearance (ContentView.swift `.task` block).
+- `just observe-mse [duration]` — bundles, sets both flags, launches `.app` via `open -n -F --stderr`, kills after `duration` seconds, prints `[Autoplay]` / `[MSE Observer]` / `[MSE]` summaries from `.build/mse-trace.log`. Self-driven; no manual clicks.
+- `just observe-mse-off` — disable both flags after iterating.
+
+#### Findings (one short clip, ~25s capture)
+
+YouTube on macOS WKWebView uses MSE with **separate audio and video SourceBuffers**:
+- Audio: `audio/webm; codecs="opus"`
+- Video: `video/webm; codecs="vp09.00.51.08.01.01.01.01.00"` (VP9 1080p)
+
+Codec probing fingerprints WebKit aggressively before construction (~80 `isTypeSupported` calls). YouTube tries weird inputs (`channels=99`, `decode-to-texture=true`, `eotf=catavision`, `cryptoblockformat=invalidformat`) — WebKit returns `true` for unrecognized parameters as long as the base type is supported. AV1 (`av01.*`) returns `false` on this Mac. So the shim's `isTypeSupported` must mirror what AVPlayer can actually decode, not what JS WebCodecs claims (since on tvOS WebCodecs lies — see `project_tvos_webcodecs_dead.md`).
+
+Lifecycle for the trace captured (videoID `aLRpyyW4HBA`):
+1. `new MediaSource()` → `URL.createObjectURL(ms)` → `blob:https://www.youtube.com/<uuid>` set on `<video>.src`.
+2. `sourceopen` fires → two `addSourceBuffer` calls (audio sbId=1, video sbId=2).
+3. `abort()` on each before first append (player resets state).
+4. Init segment: `appendBuffer(221 bytes)` (video init), `appendBuffer(259 bytes)` (audio init).
+5. First media segment: `appendBuffer(10.8 MB)` video — one large chunk, not many small ones. Audio segments are 12–130 KB.
+6. Steady-state: video segments ~5–11 MB every ~6 s; audio segments 12–67 KB at higher cadence (~10 Hz around buffer fills).
+7. `buffered` and `updating` are read once each (snitched on first read; player doesn't poll the wrappers — likely caches into compiled-player state machine).
+
+So the shim's hot path is `appendBuffer` of large `ArrayBuffer`s. The bridge to native must avoid copying — `WKURLSchemeHandler` POST body delivery is `Data` already, but the JS side must hand off the underlying buffer (transferable, not structuredClone) to the `fetch` so the player doesn't pay a copy. **Validate this in phase 2.**
+
+`endOfStream` was not observed in the 25 s trace (clip didn't finish). TODO: capture a full play-through.
+
+### Phase 2 — Capture (macOS) — **done 2026-04-29**
+
+**Scope:** Tee, don't replace. The phase-1 observer (`mse-observer.js`) base64-encodes early `appendBuffer` chunks and posts them through the existing `utvMSE` `WKScriptMessageHandler`. Swift-side `MSECaptureSink` decodes and writes them to disk for ffprobe sanity-check. Real `MediaSource` still drives playback — capture is non-destructive, so we can leave `utv.mseShim` on while iterating.
+
+**Goal:** Confirm the byte path works; sanity-check dumps with `ffprobe`/QuickTime.
+
+**Deliverable:** `Sources/utvCore/MSECaptureSchemeHandler.swift` (the `MSECaptureSink` singleton — name kept for git history; the WKURLSchemeHandler approach was dropped, see below). Captured early segments at `~/Library/Containers/com.utv.app/Data/Library/Caches/com.utv.app/mse-segments/<session>/ms<id>-sb<id>/<kind>-<seq>.bin`.
+
+#### Transport pivot — CSP blocks custom-scheme `fetch`
+
+The original plan was `fetch('utv://mse/...', {body: chunk})` answered by a `WKURLSchemeHandler`. YouTube's `Content-Security-Policy: connect-src` directive vetoes it: every fetch from `https://www.youtube.com` to `utv://` fails with `"Load failed"` before WebKit even consults the scheme handler. CSP can be patched at the response level (we already rewrite YouTube's `Set-Cookie` headers via `WKContentRuleList`), but stripping CSP would weaken the page's defenses against script injection on a logged-in origin. Not worth it for a debug capture path.
+
+`WKScriptMessageHandler` is a WebKit primitive (registered in Swift, dispatched directly from the JS engine), not a network request, so CSP doesn't apply. Cost: base64 encode/decode and a JSON marshal per chunk. To keep that cost bounded, capture is throttled to the first `CAPTURE_PER_SB = 5` appends per `(msId, sbId)` — enough for init + a few media segments per stream, which is what `ffprobe` needs.
+
+#### Findings
+
+YouTube's `<video>.src = blob:https://www.youtube.com/<uuid>` lifecycle creates **two** MediaSources back-to-back during initial setup (msId=1 then msId=2; sb1/sb2 are the first MS's audio/video buffers, sb3/sb4 belong to the second). The first MS appears to be a dry run — both get init + media segments. Worth checking whether phase 3 needs to track which MS is "live" (the one bound to `<video>.src` at any moment) rather than assuming a single ms instance per session.
+
+`ffprobe` on `cat init+first-media-segment` for one (ms, sb) confirms intact bytes:
+- Audio sb: `Audio: opus, 48000 Hz, stereo, fltp` — 122 KB media segment.
+- Video sb: `Video: vp9 (Profile 0), yuv420p, 3840x2160, 24 fps` — 6.6 MB media segment (4K!).
+
+Container is WebM/Matroska (`1A 45 DF A3` EBML magic), not fMP4 — matches what the observer logged in phase 1 (`video/webm; codecs="vp09..."`). Phase 3 needs to feed Matroska into AVAssetResourceLoaderDelegate, not fMP4. AVFoundation does support Matroska on macOS Sonoma+, but VP9 hardware decode coverage and tvOS support is the remaining unknown — verify before phase 5.
+
+#### Iteration
+
+`just observe-mse [duration]` continues to be the loop. Capture sink path is logged at `[MSE Observer] installed` so it's easy to find for each session. `[MSE]` log lines redact the `b64` field (substitute `<N base64 chars>`) so the trace stays readable; the actual bytes are on disk only.
+
+### JS↔Swift transport — probe results (2026-04-29)
+
+Two cheap experiments to find a zero-encode path before committing to a heavier mechanism. Both negative; base64-over-`WKScriptMessageHandler` stays as the steady-state path until we either eat the encoding cost or implement a document-proxy CSP rewrite.
+
+**Probe A — isolated `WKContentWorld` fetch.** Hypothesis: WebKit grants its named isolated worlds the same CSP exemption Chromium gives extension content scripts, so `fetch('utvprobe://...')` from `WKContentWorld.world(name: "utvProbe")` would reach a `WKURLSchemeHandler` even when YouTube's `connect-src` forbids it. Result: **blocked.** Both `page` and `isolated` worlds catch a `TypeError: Load failed` on the fetch promise, and the scheme handler is never invoked. WebKit isolates the JS heap but not the network policy.
+
+**Probe B — binary `postMessage` body.** Hypothesis: WKScriptMessageHandler structured-cloning of `Uint8Array` / `ArrayBuffer` produces `NSData` (single copy, no encoding). Result: **degenerate marshaling.** A `Uint8Array` arrives as `NSDictionary` with one numeric-key entry per byte (`{0: 222, 1: 173, …}`); an `ArrayBuffer` arrives as an empty dictionary. Reconstructing bytes is technically possible from the Uint8Array form but at ~1 NSDictionary entry per byte — orders of magnitude worse than base64 for the 5–11 MB video chunks.
+
+**Untested — `WKWebExtension` content script (macOS 15+ / iOS 18+).** Apple's first-class WebExtension API ships content scripts in their own world with their own origin (`safari-web-extension://<id>/`) and their own CSP. Unlike `WKContentWorld`, this is the mechanism Chrome extensions use to bypass page CSP, and WebKit replicates it. Two unanswered questions: (a) does an extension content script's `fetch('utv://...')` actually reach a host-registered `WKURLSchemeHandler`, or are extensions limited to http(s) + their own origin? (b) is `WKWebExtension` exposed on tvOS at all (likely no — it's the more locked-down WebKit sibling). The `WKWebExtensionMessagePort` *messaging* path doesn't help the data plane (JSON-only, same base64 problem); only direct extension-world `fetch` to a custom scheme wins. Cost: ~1–2 days to build a minimum extension (manifest, content script, message routing, .app packaging) before the probe even runs. Worth doing if the base64 path turns out to starve the renderer at 4K, otherwise defer.
+
+**Implications.** Production transport choices reduce to:
+1. **Status quo** — base64-over-postMessage. ~33% wire bloat + JSON wrap + main-thread encode. Fine for capture (throttled), painful for steady-state at 4K bitrates.
+2. **Document proxy + CSP rewrite** — register a `WKURLSchemeHandler` for `https://www.youtube.com/*`, fetch upstream from Swift via `URLSession`, mutate `Content-Security-Policy` to permit `connect-src utv:`, stream body back. Substantial subsystem (cookie/HSTS/cache bridging). Once landed, hot-path is one zero-encode `fetch` per segment.
+3. **Native pull** — `evaluateJavaScript("dequeue()")` from Swift on AVPlayer demand. Adds round-trip latency but provides natural backpressure. Doesn't avoid base64 by itself; only helps if combined with (1).
+
+Phase 3 starts on (1) since the bytes path already works; (2) becomes the optimization once playback is wired and we see whether base64 actually starves the renderer at 4K.
+
+The probe code lives behind `utv.mseShim` in `Sources/utvCore/MSEProbeHandler.swift` + WebPlayerView; safe to leave installed for re-running if WebKit ships new isolated-world or structured-clone semantics.
+
+### Phase 3 — Playback (macOS, ~1-2 days)
+
+**Scope:** Wire received bytes into `AVAssetResourceLoaderDelegate` backing an `AVPlayerItem`. `AVPlayerLayer` overlays the WebView; `<video>` is muted/hidden. Mirror AVPlayer's clock back into the shim so the player's `currentTime` reads make sense.
+
+**Goal:** One end-to-end video, audio in sync, basic seek works.
+
+**Deliverable:** `MSEResourceLoader.swift`, AVPlayer overlay view, fake-`<video>` event mirror. Sketch the `<video>` event surface needed (`progress`, `timeupdate`, `play`, `pause`, `ended`, `seeking`, `seeked`, `waiting`).
+
+### Phase 4 — State-machine fidelity (macOS, ~1-2 days)
+
+**Scope:** Whatever phase 1's logs surface — `SourceBuffer.buffered` / `seekable` / `duration` accuracy, quota errors, `updateend` timing, `endOfStream` semantics, ABR codec switches (multiple SourceBuffers, codec changes mid-stream).
+
+**Goal:** Long videos, scrubs, ABR up/down switches, end-of-stream all clean. Compare against native MSE side-by-side via the menu-bar toggle.
+
+**Deliverable:** Hardened shim. Known-broken edge cases documented.
+
+### Phase 5 — Port to tvOS (~half day)
+
+**Scope:** Shim ships verbatim (it's pure JS in `Resources/`). Swap host view from `NSView`+`AVPlayerView` (macOS) to `UIView`+`AVPlayerLayer` (tvOS). Validate against the videos that currently stall.
+
+**Deliverable:** mse-shim path enabled on tvOS by default if it works; fall back to the existing WKWebView-only path otherwise.
+
+## Open questions / risks
+
+- **`<video>.src` with `blob:utv-shim/...`** — does WKWebView actually load a custom-scheme URL set on `<video>.src`? May need to set the `<video>`'s source via `<source>` child element instead, or use `MediaSource.canConstructInDedicatedWorker` etc. tricks. Probe early.
+- **`URL.createObjectURL` interception** — the player may cache `URL` before our document-start runs. Same pattern as fullscreen override has worked, but verify on `youtube.com/watch` specifically.
+- **Codec string round-trip** — YouTube probes `MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"')` etc. before constructing. Shim must answer truthfully (consult `AVURLAsset` / `AVAssetResourceLoader` capabilities) so the player picks codecs we can actually feed to AVPlayer.
+- **Live VODs / DASH dynamic manifests** — segment timeline can change mid-playback. Out of scope for prototype; document if it breaks.
+- **Audio sync** — phase 1 confirmed YouTube uses **separate** audio/video SourceBuffers (not muxed). Phase 3 must drive two `AVAssetResourceLoaderDelegate`-backed assets and keep their clocks aligned, or build a JS-side muxer that interleaves into a single Matroska stream before handoff. Defer the choice until phase 3 prototyping.
+- **Container is WebM/Matroska, not fMP4** — confirmed in phase 2 ffprobe output. AVFoundation supports Matroska on macOS Sonoma+, but VP9 hardware decode and tvOS Matroska support need probing before phase 5. If tvOS can't ingest Matroska, phase 3's resource-loader will need to remux on the fly (or we negotiate codecs via `isTypeSupported` to force a container the player has fMP4 fallback for).
+- **Two MediaSources per session** — phase 2 saw msId=1 (dry-run?) constructed before msId=2 (the one bound to `<video>.src`). Phase 3 must track which MS is currently the live one rather than assuming a singleton.
+
+## Out of scope (for now)
+
+- DRM / EME (YouTube paid content uses Widevine — won't work via this path).
+- Casting / AirPlay routing of the AVPlayer overlay.
+- Background audio / picture-in-picture.
+- Replacing the WKWebView entirely. The page DOM is still the source of truth for chrome and SPA navigation; we only commandeer the `<video>`.
+
+## When done
+
+This doc rewrites itself: "Architecture" stays as the canonical diagram, "Phases" collapses into a "How it works today" section, "Open questions" become validated decisions or known limitations.

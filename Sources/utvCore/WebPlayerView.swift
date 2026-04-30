@@ -57,6 +57,77 @@ extension WebPlayerView {
         config.userContentController.add(context.coordinator, name: "utvPosition")
         config.userContentController.add(context.coordinator, name: "utvFullscreen")
 
+        #if os(macOS)
+        // CSP-bypass probe — does an isolated WKContentWorld bypass page CSP for
+        // fetches? See docs/mse-shim.md "Open questions". Two probes fire from
+        // every YouTube document: page-world (control, expect blocked by
+        // connect-src) and isolated-world (test). The scheme handler logs hits.
+        if UserDefaults.standard.bool(forKey: "utv.mseShim") {
+            config.setURLSchemeHandler(MSEProbeHandler(), forURLScheme: "utvprobe")
+            // Register utvProbe message handler in BOTH worlds so each probe
+            // can report its own outcome through its own world's bridge.
+            config.userContentController.add(context.coordinator,
+                                             contentWorld: .page,
+                                             name: "utvProbe")
+            config.userContentController.add(context.coordinator,
+                                             contentWorld: .world(name: "utvProbe"),
+                                             name: "utvProbe")
+            let probeBody = """
+                (function(world) {
+                    function send(body) {
+                        try { window.webkit.messageHandlers.utvProbe.postMessage(body); } catch (e) {}
+                    }
+                    send({ phase: 'start', world: world, href: location.href });
+                    // Option 3 probe: can WKScriptMessageHandler carry binary
+                    // without base64? Send a Uint8Array, an ArrayBuffer, and a
+                    // Blob — Swift logs the resulting type/byte-count for each.
+                    var u8 = new Uint8Array([0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+                    try { send({ phase: 'binU8', world: world, payload: u8 }); }
+                    catch (e) { send({ phase: 'binU8.err', world: world, error: String(e && e.message || e) }); }
+                    try { send({ phase: 'binAB', world: world, payload: u8.buffer }); }
+                    catch (e) { send({ phase: 'binAB.err', world: world, error: String(e && e.message || e) }); }
+                    // Option 1 probe: fetch to custom scheme (expected: blocked
+                    // in both worlds — see prior run; kept as a regression check).
+                    var url = 'utvprobe://probe/?world=' + world + '&t=' + Date.now();
+                    try {
+                        fetch(url, { method: 'POST', body: u8.buffer })
+                            .then(function(r) { send({ phase: 'fetch.ok', world: world, status: r.status }); })
+                            .catch(function(e) { send({ phase: 'fetch.catch', world: world, error: String(e && e.message || e) }); });
+                    } catch (e) {
+                        send({ phase: 'fetch.throw', world: world, error: String(e && e.message || e) });
+                    }
+                })
+                """
+            if let pageProbe = makePageUserScript(
+                source: "(\(probeBody))('page');",
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true) {
+                config.userContentController.addUserScript(pageProbe)
+            }
+            let isoProbe = makeIsolatedUserScript(
+                source: "(\(probeBody))('isolated');",
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true,
+                worldName: "utvProbe")
+            config.userContentController.addUserScript(isoProbe)
+            NSLog("[MSE Probe] installed (page + isolated world fetch probes)")
+        }
+
+        // MSE observer + capture (phases 1-2 of docs/mse-shim.md). Gated by
+        // UserDefaults `utv.mseShim` so the macOS Debug menu can flip it for
+        // A/B testing. No-op on tvOS — there's no real MediaSource to wrap.
+        // Bytes ride through the utvMSE message channel (CSP blocks fetch()
+        // to custom schemes from a YouTube page) and land on disk via
+        // MSECaptureSink — see Sources/utvCore/MSECaptureSchemeHandler.swift.
+        if UserDefaults.standard.bool(forKey: "utv.mseShim"),
+           let observerURL = utvResource("mse-observer", withExtension: "js"),
+           let observerSource = try? String(contentsOf: observerURL, encoding: .utf8),
+           let observer = makePageUserScript(source: observerSource, injectionTime: .atDocumentStart, forMainFrameOnly: false) {
+            config.userContentController.addUserScript(observer)
+            config.userContentController.add(context.coordinator, name: "utvMSE")
+            NSLog("[MSE Observer] installed (utv.mseShim=on, capture sink: %@)",
+                  MSECaptureSink.shared.captureRoot.path)
+        }
+        #endif
+
         // Disable autoplay-next: set YouTube's preference before page loads
         if let disableAutoplay = makePageUserScript(source: """
             (function() {
@@ -74,7 +145,7 @@ extension WebPlayerView {
         // d-pad focus shim — see UtvFocusHostView for the host-side bridge and
         // docs/tvos-dpad-navigation.md for the design. Injected at document start,
         // every frame, so iframes (when we get to them) inherit it for free.
-        if let shimURL = Bundle.module.url(forResource: "focus-shim", withExtension: "js"),
+        if let shimURL = utvResource("focus-shim", withExtension: "js"),
            let shimSource = try? String(contentsOf: shimURL, encoding: .utf8),
            let shim = makePageUserScript(source: shimSource, injectionTime: .atDocumentStart, forMainFrameOnly: false) {
             config.userContentController.addUserScript(shim)
@@ -167,6 +238,52 @@ extension WebPlayerView {
                     window.toggleFullScreen(nil)
                 }
                 #endif
+                return
+            }
+
+            if message.name == "utvProbe" {
+                let worldStr = message.world == .page ? "page" : "isolated"
+                let body = message.body
+                let typeStr = String(describing: type(of: body))
+                if let data = body as? Data {
+                    let head = data.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    NSLog("[MSE Probe] msg world=%@ type=Data(%d) head=%@",
+                          worldStr, data.count, head)
+                } else if let dict = body as? [String: Any], let payload = dict["payload"] {
+                    let payloadType = String(describing: type(of: payload))
+                    var size = -1
+                    var head = ""
+                    if let d = payload as? Data { size = d.count; head = d.prefix(8).map { String(format: "%02x", $0) }.joined() }
+                    if let arr = payload as? [Any] { size = arr.count; head = "[arr] " + String(describing: arr.prefix(8)) }
+                    if let dictPayload = payload as? [AnyHashable: Any] { head = "[dict keys] " + dictPayload.keys.map(String.init(describing:)).joined(separator: ",") }
+                    NSLog("[MSE Probe] msg world=%@ phase=%@ payloadType=%@ size=%d head=%@",
+                          worldStr,
+                          dict["phase"] as? String ?? "?",
+                          payloadType, size, head)
+                } else {
+                    NSLog("[MSE Probe] msg world=%@ type=%@ body=%@",
+                          worldStr, typeStr, String(describing: body))
+                }
+                return
+            }
+
+            if message.name == "utvMSE" {
+                #if os(macOS)
+                // Capture frames carry a base64-encoded segment alongside the
+                // log fields. Peel the b64 off so we don't smear binary data
+                // across stderr; the rest of the payload still gets logged.
+                if let s = message.body as? String,
+                   let json = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any],
+                   (json["kind"] as? String) == "capture",
+                   let b64 = json["b64"] as? String {
+                    MSECaptureSink.shared.write(payload: json, base64: b64)
+                    var redacted = json
+                    redacted["b64"] = "<\(b64.count) base64 chars>"
+                    NSLog("[MSE] %@", String(describing: redacted))
+                    return
+                }
+                #endif
+                NSLog("[MSE] %@", String(describing: message.body))
                 return
             }
 

@@ -18,10 +18,32 @@ func makePageUserScript(
     #endif
 }
 
+#if os(macOS)
+@inline(__always)
+func makeIsolatedUserScript(
+    source: String,
+    injectionTime: WKUserScriptInjectionTime,
+    forMainFrameOnly: Bool,
+    worldName: String
+) -> WKUserScript {
+    WKUserScript(source: source, injectionTime: injectionTime, forMainFrameOnly: forMainFrameOnly,
+                 in: .world(name: worldName))
+}
+#endif
+
+// Resolve a packaged JS/JSON resource regardless of how the binary is launched:
+// inside an .app bundle (Contents/Resources/, flat-copied by scripts/bundle-app.sh)
+// vs. SwiftPM's `swift run` flow (Bundle.module). Bundle.module can't be used
+// inside a real .app — the auto-generated accessor expects the bundle next to
+// the executable, but codesign rejects unsealed content at the .app root.
+@inline(__always)
+func utvResource(_ name: String, withExtension ext: String) -> URL? {
+    Bundle.main.url(forResource: name, withExtension: ext)
+        ?? Bundle.module.url(forResource: name, withExtension: ext)
+}
+
 private let resourceBundle: Bundle = {
-    // In the .app bundle, resources are in Contents/Resources/.
-    // For `swift run` (no .app), fall back to SwiftPM's Bundle.module.
-    if let url = Bundle.main.url(forResource: "content-rules", withExtension: "json") {
+    if Bundle.main.url(forResource: "content-rules", withExtension: "json") != nil {
         return Bundle.main
     }
     return Bundle.module

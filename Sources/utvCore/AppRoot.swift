@@ -40,6 +40,9 @@ public struct AppRoot: Scene {
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
             }
+            CommandMenu("Debug") {
+                MSEShimToggle()
+            }
         }
         #endif
         .modelContainer(container)
@@ -49,5 +52,13 @@ public struct AppRoot: Scene {
 #if os(macOS)
 public extension Notification.Name {
     static let utvSyncMenuRequested = Notification.Name("utv.sync.menuRequested")
+}
+
+private struct MSEShimToggle: View {
+    @AppStorage("utv.mseShim") private var enabled: Bool = false
+
+    var body: some View {
+        Toggle("MSE Observer (re-open player to apply)", isOn: $enabled)
+    }
 }
 #endif

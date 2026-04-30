@@ -17,10 +17,15 @@ mkdir -p "$MACOS" "$RESOURCES"
 # Copy executable
 cp "$BUILD_DIR/utv" "$MACOS/utv"
 
-# Copy resource files directly into Resources/ (flat, no bundle wrapper)
-if [ -d "$BUILD_DIR/utv_utv.bundle" ]; then
-    cp -R "$BUILD_DIR/utv_utv.bundle/"* "$RESOURCES/" 2>/dev/null || true
-fi
+# Copy SwiftPM resource bundle contents flat into Resources/. Code accesses
+# them via `Bundle.main.url(forResource:withExtension:)` (see utvResources in
+# Sources/utvCore/AdBlocker.swift). We deliberately do NOT use Bundle.module
+# in .app contexts: the auto-generated accessor expects the bundle next to
+# the executable, but codesign rejects unsealed contents at the .app root.
+for bundle in "$BUILD_DIR"/*.bundle; do
+    [ -d "$bundle" ] || continue
+    cp -R "$bundle/"* "$RESOURCES/" 2>/dev/null || true
+done
 
 # Build app icon from .iconset (no Xcode/actool needed)
 ICONSET="$REPO_ROOT/AppIcon.iconset"

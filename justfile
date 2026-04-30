@@ -81,15 +81,26 @@ launch-tv:
         --device "$TV_DEVICE_ID" \
         com.utv.tv
 
-# Launch utv on the Apple TV with --console (streams stdout/stderr until process exits).
+# Launch utv on the Apple TV with --console. Tees stdout/stderr to
+# .build/tv-console.log (truncated first). Designed to be backgrounded so
+# you can `tail -F .build/tv-console.log | grep ...` separately. The
+# foreground process exits when the app exits or the console XPC tunnel
+# drops (Mercury 1001) — the log file remains.
 launch-tv-console:
     #!/usr/bin/env bash
     set -euo pipefail
     : "${TV_DEVICE_ID:?TV_DEVICE_ID not set — see .envrc}"
+    mkdir -p .build
+    : > .build/tv-console.log
+    echo "[just] launch-tv-console → .build/tv-console.log" | tee -a .build/tv-console.log
     xcrun devicectl device process launch \
         --device "$TV_DEVICE_ID" \
         --console \
-        com.utv.tv
+        com.utv.tv 2>&1 | tee -a .build/tv-console.log
+
+# Tail the persistent tvOS console log (whatever launch-tv-console wrote).
+tv-log:
+    tail -F .build/tv-console.log
 
 # Terminate any running utv process on the Apple TV (best-effort).
 kill-tv:
@@ -117,13 +128,57 @@ logs-tv:
     echo "Logs at $out"
     find "$out" -name '*utv*' -o -name '*crash*' 2>/dev/null | head -20
 
-# Full iteration loop: deploy fresh build, then launch with console output.
-iterate-tv: deploy-tv launch-tv-console
+# Kill + build + install. NO launch. Exit status reflects build/install
+# success — meant to be the "I can wait for this" phase. Use
+# launch-tv-console (or tv-log) afterwards to observe the running app.
+redeploy-tv: kill-tv deploy-tv
 
 # Build and assemble + launch .app bundle
 run: build
     ./scripts/bundle-app.sh
     open .build/utv.app
+
+# Build, enable the MSE observer + auto-play flags, launch the .app via `open`
+# with stderr redirected to .build/mse-trace.log, kill after $duration seconds,
+# then print the [MSE] events. Designed for self-driven iteration on the shim.
+observe-mse duration='30': build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ./scripts/bundle-app.sh
+    defaults write com.utv.app utv.mseShim -bool YES
+    defaults write com.utv.app utv.autoPlayOnLaunch -bool YES
+    mkdir -p .build
+    : > .build/mse-trace.log
+    # Kill any existing instance so launch is clean.
+    pkill -x utv 2>/dev/null || true
+    sleep 0.5
+    echo "[just] observe-mse → .build/mse-trace.log ({{duration}}s)"
+    # `open --stderr` lets us capture the GUI app's NSLog output (which goes
+    # to stderr). -n forces a new instance, -F skips state restoration so the
+    # window actually appears (which is required for ContentView's .task to
+    # fire — SwiftUI doesn't run task modifiers on hidden views).
+    open -n -F --stdout .build/mse-trace.log --stderr .build/mse-trace.log .build/utv.app
+    sleep {{duration}}
+    pkill -x utv 2>/dev/null || true
+    sleep 0.5
+    echo ""
+    echo "==> [Autoplay]:"
+    grep '\[Autoplay\]' .build/mse-trace.log || echo "  (none — autoplay didn't fire)"
+    echo ""
+    echo "==> [MSE Observer] install:"
+    grep '\[MSE Observer\]' .build/mse-trace.log || echo "  (none — observer wasn't installed)"
+    echo ""
+    echo "==> [MSE] events (first 200):"
+    grep '\[MSE\]' .build/mse-trace.log | head -200 || echo "  (none)"
+    echo ""
+    echo "Full trace: .build/mse-trace.log ($(wc -l < .build/mse-trace.log) lines)"
+
+# Disable the MSE observer auto-play flags. Use this after iterating with
+# observe-mse so manual launches behave normally again.
+observe-mse-off:
+    defaults write com.utv.app utv.mseShim -bool NO
+    defaults write com.utv.app utv.autoPlayOnLaunch -bool NO
+    @echo "Disabled utv.mseShim and utv.autoPlayOnLaunch"
 
 # Ensure submodules are initialised and scriptlets are in place (no network if already done)
 _ensure-resources:
