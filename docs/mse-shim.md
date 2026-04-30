@@ -159,15 +159,32 @@ The probe code lives behind `utv.mseShim` in `Sources/utvCore/MSEProbeHandler.sw
 
 **Deliverable:** Codec filter in `Sources/utvCore/Resources/mse-observer.js` (`lieIsTypeSupported`).
 
-### Phase 3 — Playback (macOS, ~1-2 days)
+### Phase 3a — Buffered playback MVP — **done 2026-04-30**
 
-**Scope:** Wire received fMP4 bytes into `AVAssetResourceLoaderDelegate` backing an `AVPlayerItem`. Two delegates (one per SourceBuffer: H.264 video, AAC audio) feeding two `AVURLAsset`s; clocks stay aligned via `AVPlayer` master clock. `AVPlayerLayer` overlays the WebView; `<video>` is muted/hidden. Mirror AVPlayer's clock back into the shim so the player's `currentTime` reads make sense.
+**Scope:** Prove AVFoundation can ingest the captured fMP4 segments end-to-end before tackling live streaming. Bumped `CAPTURE_PER_SB` from 5 to 9999 so a full session lands on disk; added `MSEPlayer.playLatestCapture()` (in `Sources/utvCore/MSEPlayer.swift`) that:
 
-**Simplified vs. earlier sketch:** No Matroska parsing, no remuxing, no VP9 hardware-decode probing. fMP4 segments concatenate cleanly behind the resource loader.
+1. Picks the most recent session under `MSECaptureSink`'s capture root.
+2. For each `(msId, sbId)` subdir, concatenates `*.bin` files in seq order into `concat.mp4`.
+3. Wraps each concat as an `AVURLAsset`, loads its tracks asynchronously, and folds the audio + video tracks into one `AVMutableComposition`.
+4. Plays the composition via `AVPlayer` in a borderless `AVPlayerView` window.
 
-**Goal:** One end-to-end video, audio in sync, basic seek works.
+Trigger: Debug menu → "Play Latest MSE Capture" (or set `utv.mseAutoPlayCapture` and the app self-launches into playback on next start).
 
-**Deliverable:** `MSEResourceLoader.swift`, AVPlayer overlay view, fake-`<video>` event mirror. Sketch the `<video>` event surface needed (`progress`, `timeupdate`, `play`, `pause`, `ended`, `seeking`, `seeked`, `waiting`).
+**Result:** `[MSEPlayer]` log shows audio+video tracks loaded with correct durations, AVPlayer plays the captured clip back. Confirms the H.264+AAC fMP4 codec lie really does produce a stream AVPlayer can decode without remuxing.
+
+**Cross-platform note:** `AVMutableComposition`, `AVPlayer`, `AVPlayerLayer`, and `AVAssetResourceLoaderDelegate` (next phase) are all available on tvOS. Only `AVPlayerView` is macOS-only — on tvOS we'll swap it for `AVPlayerViewController`. The composition + player core ports verbatim.
+
+### Phase 3b — Live streaming via AVAssetResourceLoaderDelegate
+
+**Scope:** Replace "buffer whole session, then play" with byte-by-byte streaming so playback starts as MSE appends arrive. Two `AVAssetResourceLoaderDelegate`s (audio + video) sit behind custom-scheme `AVURLAsset`s; appendBuffer chunks land in growable per-stream buffers that wake any waiting loading requests. The composition pattern from 3a stays — only the `AVURLAsset` source changes.
+
+**Goal:** Live playback, basic seek works.
+
+**Deliverable:** `MSEResourceLoader.swift`, fake-`<video>` event mirror. Sketch the `<video>` event surface needed (`progress`, `timeupdate`, `play`, `pause`, `ended`, `seeking`, `seeked`, `waiting`).
+
+### Phase 3c — Overlay mode
+
+**Scope:** Stop opening a separate window. Mount `AVPlayerLayer` over the WKWebView, mute the on-page `<video>`, drive playback exclusively through the bridge. Sets up the user-facing form factor for the tvOS port.
 
 ### Phase 4 — State-machine fidelity (macOS, ~1-2 days)
 

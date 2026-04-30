@@ -42,7 +42,7 @@
     // subject to CSP). It's slow — limit to the first N segments per
     // (msId, sbId) so we get init + early media for ffprobe sanity-check
     // without paying the encode cost on every steady-state append.
-    const CAPTURE_PER_SB = 5;
+    const CAPTURE_PER_SB = 9999;
     const captureCounts = new Map(); // key: msId|sbId → count
 
     function bytesToBase64(u8) {

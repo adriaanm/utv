@@ -22,6 +22,13 @@ public struct AppRoot: Scene {
             // The tvOS startup pull is driven from ContentView (it gates WebPlayerView
             // on the consent cookie that the pull delivers — see docs/tvos-port.md).
             ContentView()
+                #if os(macOS)
+                .task {
+                    if UserDefaults.standard.bool(forKey: "utv.mseAutoPlayCapture") {
+                        MSEPlayer.playLatestCapture()
+                    }
+                }
+                #endif
         }
         #if os(macOS)
         .defaultSize(width: 1280, height: 800)
@@ -42,6 +49,9 @@ public struct AppRoot: Scene {
             }
             CommandMenu("Debug") {
                 MSEShimToggle()
+                Button("Play Latest MSE Capture") {
+                    Task { @MainActor in MSEPlayer.playLatestCapture() }
+                }
             }
         }
         #endif
