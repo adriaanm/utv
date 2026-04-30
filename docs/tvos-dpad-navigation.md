@@ -1,6 +1,6 @@
 # tvOS d-pad Navigation Inside the WKWebView
 
-Status: **pending.** Post-MSE-shim MVP. After the MSE shim delivers native AVPlayerViewController playback with hidden WebView, the focus shim is only needed for interactions we don't cover with native controls.
+Status: **deferred.** The MSE shim's `AVPlayerViewController` provides native playback controls, so d-pad navigation inside the WKWebView is only needed for non-playback interactions.
 
 ## Why
 
